@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ["17", "21"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: gradle
+      - name: Run tests, strict Javadoc, jar, and local publish check
+        run: ./gradlew check javadoc jar publishToMavenLocal
+      - name: Run mutation and edit-sequence fuzz sweep
+        run: ./gradlew fuzz -Piters=20000
