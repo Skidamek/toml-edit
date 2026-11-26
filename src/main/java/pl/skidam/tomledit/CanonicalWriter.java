@@ -314,7 +314,7 @@ final class CanonicalWriter {
 		StringBuilder sb = null;
 		for (int i = 0; i < line.length(); i++) {
 			char c = line.charAt(i);
-			if ((c <= 0x08) || (c >= 0x0A && c <= 0x1F) || c == 0x7F) {
+			if (TomlLexer.isIllegalControlChar(c)) {
 				if (sb == null) {
 					sb = new StringBuilder(line.length());
 					sb.append(line, 0, i);
@@ -381,11 +381,21 @@ final class CanonicalWriter {
 		return sb.toString();
 	}
 
-	static String formatLocalDate(java.time.LocalDate d) {
-		int year = d.getYear();
+	static void validateYear(int year) {
 		if (year < 0 || year > 9999) {
 			throw new TomlEditException("TOML dates require 4-digit year 0000..9999, got: " + year);
 		}
+	}
+
+	static void validateOffset(java.time.ZoneOffset off) {
+		if (off.getTotalSeconds() % 60 != 0) {
+			throw new TomlEditException("TOML timezone offsets cannot include seconds, got: " + off);
+		}
+	}
+
+	static String formatLocalDate(java.time.LocalDate d) {
+		int year = d.getYear();
+		validateYear(year);
 		return String.format(java.util.Locale.ROOT, "%04d-%02d-%02d", year, d.getMonthValue(), d.getDayOfMonth());
 	}
 
@@ -395,9 +405,7 @@ final class CanonicalWriter {
 
 	static String formatOffsetDateTime(java.time.OffsetDateTime odt) {
 		java.time.ZoneOffset off = odt.getOffset();
-		if (off.getTotalSeconds() % 60 != 0) {
-			throw new TomlEditException("TOML timezone offsets cannot include seconds, got: " + off);
-		}
+		validateOffset(off);
 		String offStr = off.getTotalSeconds() == 0 ? "Z" : off.getId();
 		return formatLocalDate(odt.toLocalDate()) + "T" + formatLocalTime(odt.toLocalTime()) + offStr;
 	}

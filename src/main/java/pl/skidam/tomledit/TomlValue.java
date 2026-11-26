@@ -414,7 +414,8 @@ public sealed interface TomlValue
 		 */
 		public OffsetDateTimeVal(OffsetDateTime value, String literal) {
 			this.value = Objects.requireNonNull(value, "value");
-			CanonicalWriter.formatOffsetDateTime(value);
+			CanonicalWriter.validateOffset(value.getOffset());
+			CanonicalWriter.validateYear(value.getYear());
 			this.literal = Objects.requireNonNull(literal, "literal");
 		}
 
@@ -474,7 +475,7 @@ public sealed interface TomlValue
 		 */
 		public LocalDateTimeVal(LocalDateTime value, String literal) {
 			this.value = Objects.requireNonNull(value, "value");
-			CanonicalWriter.formatLocalDateTime(value);
+			CanonicalWriter.validateYear(value.getYear());
 			this.literal = Objects.requireNonNull(literal, "literal");
 		}
 
@@ -534,7 +535,7 @@ public sealed interface TomlValue
 		 */
 		public LocalDateVal(LocalDate value, String literal) {
 			this.value = Objects.requireNonNull(value, "value");
-			CanonicalWriter.formatLocalDate(value);
+			CanonicalWriter.validateYear(value.getYear());
 			this.literal = Objects.requireNonNull(literal, "literal");
 		}
 

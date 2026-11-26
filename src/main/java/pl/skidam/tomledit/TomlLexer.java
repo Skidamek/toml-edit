@@ -153,7 +153,7 @@ final class TomlLexer {
 				throw fail(ErrorKind.CONTROL_CHARACTER, "bare carriage return inside comment");
 			}
 			int cp = lead >= 0 ? lead : Utf8.decode(b, pos);
-			if (isIllegalCommentChar(cp)) {
+			if (isIllegalControlChar(cp)) {
 				throw fail(ErrorKind.CONTROL_CHARACTER, "control character U+" + String.format("%04X", cp) + " is not allowed in a comment");
 			}
 			nextCodePoint();
@@ -161,7 +161,7 @@ final class TomlLexer {
 		return new Cst.Tok(Cst.TokKind.COMMENT, slice(start, pos));
 	}
 
-	private static boolean isIllegalCommentChar(int cp) {
+	static boolean isIllegalControlChar(int cp) {
 		return (cp <= 0x08) || (cp >= 0x0A && cp <= 0x1F) || cp == 0x7F;
 	}
 
@@ -203,7 +203,7 @@ final class TomlLexer {
 			}
 			int charLine = line, charCol = col, charPos = pos;
 			int cp = nextCodePoint();
-			if (isIllegalBasicStringChar(cp)) {
+			if (isIllegalControlChar(cp)) {
 				throw failAt(ErrorKind.CONTROL_CHARACTER, "unescaped control character in string", charLine, charCol, charPos);
 			}
 			sb.appendCodePoint(cp);
@@ -274,7 +274,7 @@ final class TomlLexer {
 			}
 			int charLine = line, charCol = col, charPos = pos;
 			int cp = nextCodePoint();
-			if (isIllegalBasicStringChar(cp)) {
+			if (isIllegalControlChar(cp)) {
 				throw failAt(ErrorKind.CONTROL_CHARACTER, "control character in " + label, charLine, charCol, charPos);
 			}
 			sb.appendCodePoint(cp);
@@ -357,14 +357,10 @@ final class TomlLexer {
 			}
 			int charLine = line, charCol = col, charPos = pos;
 			int cp = nextCodePoint();
-			if (isIllegalBasicStringChar(cp)) {
+			if (isIllegalControlChar(cp)) {
 				throw failAt(ErrorKind.CONTROL_CHARACTER, "control character in literal string", charLine, charCol, charPos);
 			}
 		}
-	}
-
-	private static boolean isIllegalBasicStringChar(int cp) {
-		return (cp <= 0x08) || (cp >= 0x0A && cp <= 0x1F) || cp == 0x7F;
 	}
 
 	/** Reads a scalar value (boolean, datetime/date/time, float, or integer). */

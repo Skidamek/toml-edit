@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiFunction;
 
 /**
  * Strict, path-aware typed reader over a {@link TomlValue.Table} with recursive unknown-key tracking.
@@ -161,10 +162,7 @@ public final class TableReader {
 	 * @return optional string value
 	 */
 	public Optional<String> string(String key) {
-		TomlValue v = raw(key);
-		if (v == null) return Optional.empty();
-		if (v instanceof TomlValue.Str s) return Optional.of(s.value());
-		throw typeError(key, "string", v);
+		return read(key, TomlValue.Str.class, "string").map(TomlValue.Str::value);
 	}
 
 	/**
@@ -197,10 +195,7 @@ public final class TableReader {
 	 * @return optional boolean value
 	 */
 	public Optional<Boolean> bool(String key) {
-		TomlValue v = raw(key);
-		if (v == null) return Optional.empty();
-		if (v instanceof TomlValue.Bool b) return Optional.of(b.value());
-		throw typeError(key, "boolean", v);
+		return read(key, TomlValue.Bool.class, "boolean").map(TomlValue.Bool::value);
 	}
 
 	/**
@@ -233,16 +228,13 @@ public final class TableReader {
 	 * @return optional integer value
 	 */
 	public Optional<Integer> intVal(String key) {
-		TomlValue v = raw(key);
-		if (v == null) return Optional.empty();
-		if (v instanceof TomlValue.Int i) {
+		return read(key, TomlValue.Int.class, "integer").map(i -> {
 			long n = i.value();
 			if (n < Integer.MIN_VALUE || n > Integer.MAX_VALUE) {
 				throw new TomlValidationException(pathOf(key), "integer out of 32-bit range: " + n);
 			}
-			return Optional.of((int) n);
-		}
-		throw typeError(key, "integer", v);
+			return (int) n;
+		});
 	}
 
 	/**
@@ -310,10 +302,7 @@ public final class TableReader {
 	 * @return optional long value
 	 */
 	public Optional<Long> longVal(String key) {
-		TomlValue v = raw(key);
-		if (v == null) return Optional.empty();
-		if (v instanceof TomlValue.Int i) return Optional.of(i.value());
-		throw typeError(key, "integer", v);
+		return read(key, TomlValue.Int.class, "integer").map(TomlValue.Int::value);
 	}
 
 	/**
@@ -381,10 +370,7 @@ public final class TableReader {
 	 * @return optional double value
 	 */
 	public Optional<Double> doubleVal(String key) {
-		TomlValue v = raw(key);
-		if (v == null) return Optional.empty();
-		if (v instanceof TomlValue.Float f) return Optional.of(f.value());
-		throw typeError(key, "float", v);
+		return read(key, TomlValue.Float.class, "float").map(TomlValue.Float::value);
 	}
 
 	/**
@@ -514,10 +500,7 @@ public final class TableReader {
 	 * @return optional {@link OffsetDateTime}
 	 */
 	public Optional<OffsetDateTime> offsetDateTime(String key) {
-		TomlValue v = raw(key);
-		if (v == null) return Optional.empty();
-		if (v instanceof TomlValue.OffsetDateTimeVal dt) return Optional.of(dt.value());
-		throw typeError(key, "offset date-time", v);
+		return read(key, TomlValue.OffsetDateTimeVal.class, "offset date-time").map(TomlValue.OffsetDateTimeVal::value);
 	}
 
 	/**
@@ -527,10 +510,7 @@ public final class TableReader {
 	 * @return optional {@link LocalDateTime}
 	 */
 	public Optional<LocalDateTime> localDateTime(String key) {
-		TomlValue v = raw(key);
-		if (v == null) return Optional.empty();
-		if (v instanceof TomlValue.LocalDateTimeVal dt) return Optional.of(dt.value());
-		throw typeError(key, "local date-time", v);
+		return read(key, TomlValue.LocalDateTimeVal.class, "local date-time").map(TomlValue.LocalDateTimeVal::value);
 	}
 
 	/**
@@ -540,10 +520,7 @@ public final class TableReader {
 	 * @return optional {@link LocalDate}
 	 */
 	public Optional<LocalDate> localDate(String key) {
-		TomlValue v = raw(key);
-		if (v == null) return Optional.empty();
-		if (v instanceof TomlValue.LocalDateVal d) return Optional.of(d.value());
-		throw typeError(key, "local date", v);
+		return read(key, TomlValue.LocalDateVal.class, "local date").map(TomlValue.LocalDateVal::value);
 	}
 
 	/**
@@ -553,10 +530,7 @@ public final class TableReader {
 	 * @return optional {@link LocalTime}
 	 */
 	public Optional<LocalTime> localTime(String key) {
-		TomlValue v = raw(key);
-		if (v == null) return Optional.empty();
-		if (v instanceof TomlValue.LocalTimeVal t) return Optional.of(t.value());
-		throw typeError(key, "local time", v);
+		return read(key, TomlValue.LocalTimeVal.class, "local time").map(TomlValue.LocalTimeVal::value);
 	}
 
 	// ------------------------------------------------------------------ arrays
@@ -568,19 +542,7 @@ public final class TableReader {
 	 * @return optional mutable list of strings
 	 */
 	public Optional<List<String>> stringList(String key) {
-		TomlValue v = raw(key);
-		if (v == null) return Optional.empty();
-		if (!(v instanceof TomlValue.Array arr)) throw typeError(key, "array of strings", v);
-		List<String> out = new ArrayList<>(arr.size());
-		ConfigPath arrPath = pathOf(key);
-		for (int i = 0; i < arr.size(); i++) {
-			TomlValue elem = arr.get(i);
-			if (!(elem instanceof TomlValue.Str s)) {
-				throw new TomlValidationException(arrPath.appended(i), "expected string, got " + kindName(elem));
-			}
-			out.add(s.value());
-		}
-		return Optional.of(out);
+		return readArray(key, "array of strings", TomlValue.Str.class, "string", (s, p) -> s.value());
 	}
 
 	/**
@@ -625,19 +587,7 @@ public final class TableReader {
 	 * @return optional mutable list of longs
 	 */
 	public Optional<List<Long>> longList(String key) {
-		TomlValue v = raw(key);
-		if (v == null) return Optional.empty();
-		if (!(v instanceof TomlValue.Array arr)) throw typeError(key, "array of integers", v);
-		List<Long> out = new ArrayList<>(arr.size());
-		ConfigPath arrPath = pathOf(key);
-		for (int i = 0; i < arr.size(); i++) {
-			TomlValue elem = arr.get(i);
-			if (!(elem instanceof TomlValue.Int n)) {
-				throw new TomlValidationException(arrPath.appended(i), "expected integer, got " + kindName(elem));
-			}
-			out.add(n.value());
-		}
-		return Optional.of(out);
+		return readArray(key, "array of integers", TomlValue.Int.class, "integer", (n, p) -> n.value());
 	}
 
 	/**
@@ -651,19 +601,9 @@ public final class TableReader {
 		Objects.requireNonNull(key, "key");
 		List<TableReader> cached = childLists.get(key);
 		if (cached != null) return Optional.of(cached);
-		TomlValue v = raw(key);
-		if (v == null) return Optional.empty();
-		if (!(v instanceof TomlValue.Array arr)) throw typeError(key, "array of tables", v);
-		List<TableReader> readers = new ArrayList<>(arr.size());
-		ConfigPath arrPath = pathOf(key);
-		for (int i = 0; i < arr.size(); i++) {
-			TomlValue elem = arr.get(i);
-			if (!(elem instanceof TomlValue.Table t)) {
-				throw new TomlValidationException(arrPath.appended(i), "expected table, got " + kindName(elem));
-			}
-			readers.add(new TableReader(t, arrPath.appended(i)));
-		}
-		List<TableReader> immutable = List.copyOf(readers);
+		Optional<List<TableReader>> readers = readArray(key, "array of tables", TomlValue.Table.class, "table", TableReader::new);
+		if (readers.isEmpty()) return Optional.empty();
+		List<TableReader> immutable = List.copyOf(readers.get());
 		childLists.put(key, immutable);
 		return Optional.of(immutable);
 	}
@@ -710,7 +650,32 @@ public final class TableReader {
 		return table(key).orElseGet(() -> new TableReader(TomlValue.table(), pathOf(key)));
 	}
 
-	// ------------------------------------------------------------------ error formatting
+	// ------------------------------------------------------------------ internals & error formatting
+
+	private <T extends TomlValue> Optional<T> read(String key, Class<T> type, String expected) {
+		TomlValue v = raw(key);
+		if (v == null) return Optional.empty();
+		if (type.isInstance(v)) return Optional.of(type.cast(v));
+		throw typeError(key, expected, v);
+	}
+
+	private <T extends TomlValue, R> Optional<List<R>> readArray(String key, String arrayExpected,
+			Class<T> elemType, String elemExpected, BiFunction<T, ConfigPath, R> mapper) {
+		Optional<TomlValue.Array> arrOpt = read(key, TomlValue.Array.class, arrayExpected);
+		if (arrOpt.isEmpty()) return Optional.empty();
+		TomlValue.Array arr = arrOpt.get();
+		List<R> out = new ArrayList<>(arr.size());
+		ConfigPath arrPath = pathOf(key);
+		for (int i = 0; i < arr.size(); i++) {
+			TomlValue elem = arr.get(i);
+			ConfigPath elemPath = arrPath.appended(i);
+			if (!elemType.isInstance(elem)) {
+				throw new TomlValidationException(elemPath, "expected " + elemExpected + ", got " + kindName(elem));
+			}
+			out.add(mapper.apply(elemType.cast(elem), elemPath));
+		}
+		return Optional.of(out);
+	}
 
 	private TomlValidationException typeError(String key, String expected, TomlValue actual) {
 		return new TomlValidationException(pathOf(key), "expected " + expected + ", got " + kindName(actual));

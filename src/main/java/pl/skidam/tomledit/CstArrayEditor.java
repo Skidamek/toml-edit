@@ -76,7 +76,7 @@ final class CstArrayEditor {
 			// If we removed the last item and the new last item has no trailing newline, preserve one before ']'
 			if (index == arr.items.size()) {
 				Cst.ArrayItem newLast = arr.items.get(arr.items.size() - 1);
-				if (!endsWithNewline(newLast.trailingSameLineTrivia) && !startsWithNewline(arr.trailingTrivia)) {
+				if (!Cst.endsWithNewline(newLast.trailingSameLineTrivia) && !startsWithNewline(arr.trailingTrivia)) {
 					byte[] nl = detectNewline(arr, new byte[] {'\n'});
 					newLast.trailingSameLineTrivia.add(new Cst.Tok(Cst.TokKind.NL, nl));
 				}
@@ -214,10 +214,6 @@ final class CstArrayEditor {
 
 	private static boolean startsWithNewline(List<Cst.Tok> toks) {
 		return !toks.isEmpty() && toks.get(0).kind() == Cst.TokKind.NL;
-	}
-
-	private static boolean endsWithNewline(List<Cst.Tok> toks) {
-		return !toks.isEmpty() && toks.get(toks.size() - 1).kind() == Cst.TokKind.NL;
 	}
 
 	private static byte[] firstNewline(List<Cst.Tok> toks) {
