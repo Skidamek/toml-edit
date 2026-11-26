@@ -7,7 +7,7 @@ Zero-dependency Java 17 lossless TOML 1.1.0 concrete syntax tree (CST) editor fo
 Most Java TOML libraries either rewrite the whole file on save (destroying comments, blank lines, and formatting) or only support read-only parsing. `toml-edit` keeps the parsed file as a structured CST where every source byte lives in a token. Programmatic edits touch only the targeted node, leaving comments, blank lines, indentation, key order, and LF/CRLF endings intact.
 
 - **TOML 1.1.0 parser:** Verified against all 720 cases of the official BurntSushi `toml-test` v1.1.0 suite, with byte-exact CST round-tripping on every valid document.
-- **Canonical writer:** Emits the TOML 1.0.0-compatible subset (UTF-8, no BOM, LF), so generated files work with older 1.0.0 readers such as Python's `tomllib`. Uses single-quoted literal strings where legal for values containing `\` or `"` (such as Windows paths).
+- **Canonical writer:** Emits the TOML 1.0.0-compatible subset (UTF-8, no BOM, LF), so generated files work with older 1.0.0 readers. Uses single-quoted literal strings where legal for values containing `\` or `"` (such as Windows paths).
 - **Zero dependencies:** Pure Java 17 standard library, ~145 KB JAR.
 
 ## Installation
