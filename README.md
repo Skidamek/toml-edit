@@ -8,7 +8,7 @@ Most Java TOML libraries either rewrite the whole file on save (destroying comme
 
 - **TOML 1.1.0 parser:** Verified against all 720 cases of the official BurntSushi `toml-test` v1.1.0 suite, with byte-exact CST round-tripping on every valid document.
 - **Canonical writer:** Emits the TOML 1.0.0-compatible subset (UTF-8, no BOM, LF), so generated files work with older 1.0.0 readers. Uses single-quoted literal strings where legal for values containing `\` or `"` (such as Windows paths).
-- **Zero dependencies:** Pure Java 17 standard library, ~145 KB JAR.
+- **Zero dependencies:** Pure Java 17 standard library, ~140 KB JAR.
 
 ## Installation
 
@@ -20,7 +20,7 @@ repositories {
 }
 
 dependencies {
-    implementation("pl.skidam:toml-edit:0.3.0")
+    implementation("pl.skidam:toml-edit:0.4.0")
 }
 ```
 
@@ -83,27 +83,22 @@ byte[] updated = doc.text();
 
 ## Public API
 
-- `TomlEdit.parse(byte[])` / `TomlEdit.parse(String)` — returns `ParseResult` (`Document` or positioned `ParseError`).
-- `TomlException` — path-aware base for `TomlEditException` (invalid edits, cycles/depth overflow, or serialization failures) and `TomlValidationException` (typed-reading failures).
-- `TomlEdit.canonical(TomlValue.Table[, Comments])` / `TomlEdit.canonicalString(TomlValue.Table[, Comments])` — generates fresh canonical TOML with optional banner and per-path comments at any nesting depth.
-- `TomlValue` — sealed value tree with factory methods (`table`, `array`, `str`, `integer`, `floating`, `bool`, `offsetDateTime`, `localDateTime`, `localDate`, `localTime`), deep `copy()`, `Table.get(ConfigPath)` / `remove(String)`, and `Array.set` / `remove`.
-- `TableReader` — strict, reflection-free typed reader (`string`, `bool`, `intVal`, `longVal`, `doubleVal`, `enumVal`, temporals, `stringList`, `stringSet`, `intList`, `longList`, `enumList`, `table`, `requireTable`, `tableList`, `requireTableList`, `tableMap`, `requireTableMap`, `*OrEmpty`) with path-aware `TomlValidationException` errors and recursive `unknownKeys()` tracking.
-- `TomlSchema` — declarative defaults and comments for fresh canonical generation (`canonical()`, `canonicalString()`) and lossless convergence (`ensureDefaults(...)`, `apply(...)`), including `dynamicTable(path[, entrySchema])` for model-defined map-of-tables sections. Entry schemas provide per-entry defaults and comments; a root comment on a sub-schema documents its section header when attached as a dynamic entry or materialized at a non-root prefix. A dynamic section is managed only when the model contains its path, so `SYNC` never wipes a section the model does not mention. This is a defaults/layout schema, not a validator: use `TableReader` for typed reads, required keys, and unknown-key reporting. Banners apply only to canonical output; declared field and section comments attach whenever a value or section is newly materialized, and existing comments are never replaced or retrofitted.
-- `Document` — atomic mutations (rolling back cleanly on `TomlEditException`), supporting regular arrays and `[[array-of-tables]]`:
-  - `Document.empty()`, `text()`, `textString()`, `tree()`, `reader()`, `has(ConfigPath)`, `atomic(Consumer<Document>)`
-  - `set(ConfigPath, TomlValue)`
-  - `arrayInsert(ConfigPath, int, TomlValue)`, `arrayRemove(ConfigPath, int)`
-  - `attachedComment(ConfigPath)`, `setComment(ConfigPath, String)` (`null` removes)
-  - `insertMember(ConfigPath, String, TomlValue, String)`, `removeMember(ConfigPath)`
-  - `reconcile(TomlValue.Table, ReconcilePolicy)` (`SYNC` or `INSERT_ONLY`)
-  - `ensure(ConfigPath, TomlValue, String)`, `rename(ConfigPath, ConfigPath)`, `remove(ConfigPath)`
+- **Entry point (`TomlEdit`):** `parse(byte[])` / `parse(String)` returns a `ParseResult` (`Document` or positioned `ParseError`), and `canonical(...)` / `canonicalString(...)` emits fresh TOML 1.0.0-compatible output with optional `Comments`.
+- **Lossless editor (`Document`):** Atomic mutations (with `atomic(Consumer<Document>)` transactions) supporting regular arrays and `[[array-of-tables]]`:
+  - Inspect & transact: `Document.empty()`, `text()`, `textString()`, `tree()`, `reader()`, `has(ConfigPath)`, `atomic(Consumer<Document>)`
+  - Edit in place: `set`, `arrayInsert`, `arrayRemove`, `attachedComment`, `setComment`, `insertMember`, `removeMember`
+  - Converge & migrate: `reconcile(Table, ReconcilePolicy)` (`SYNC` or `INSERT_ONLY`), `ensure`, `rename`, `remove`
+- **Values, paths & comments (`TomlValue`, `ConfigPath`, `Comments`):** Sealed `TomlValue` tree (`Table`, `Array`, scalars, temporals) with factories and `copy()`, immutable `ConfigPath` with literal key and array-index segments, and `Comments` for top-of-file banners and per-path comments at any depth.
+- **Typed reader (`TableReader`):** Reflection-free reads for scalars, enums, temporals, typed lists/sets, and nested tables (`table*`, `tableList*`, `tableMap*`) in optional, default, and `require*` forms, with path-aware `TomlValidationException` errors and recursive `unknownKeys()` tracking.
+- **Defaults & layout schema (`TomlSchema`):** Declarative defaults, comments, and model-defined `dynamicTable` sections for canonical generation (`canonical*`) and lossless convergence (`ensureDefaults`, `apply`). Manages defaults and comments on newly materialized nodes rather than validation (use `TableReader` to validate); see the `TomlSchema` Javadoc for full dynamic-section and sub-schema semantics.
+- **Errors (`TomlException`, `ParseError`):** Sealed path-aware `TomlException` base (`TomlEditException`, `TomlValidationException`) and positioned `ParseError` with `ErrorKind`.
 
 ## Build and verify
 
 ```sh
 ./gradlew check javadoc        # toml-test v1.1.0, property tests, README checks, 5k fuzz smoke, strict Javadoc
 ./gradlew fuzz -Piters=50000   # extended mutation + edit-sequence fuzz
-./gradlew publishToMavenLocal  # install pl.skidam:toml-edit:0.3.0 locally
+./gradlew publishToMavenLocal  # install pl.skidam:toml-edit:0.4.0 locally
 ```
 
 ## License
