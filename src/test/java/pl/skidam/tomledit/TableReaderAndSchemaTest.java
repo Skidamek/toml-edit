@@ -20,6 +20,14 @@ final class TableReaderAndSchemaTest {
 		HTTP
 	}
 
+	private static Document doc(String src) {
+		return TomlEdit.parse(src.getBytes(StandardCharsets.UTF_8)).document();
+	}
+
+	private static String text(Document doc) {
+		return new String(doc.text(), StandardCharsets.UTF_8);
+	}
+
 	@Test
 	void readsTypedValuesAndTracksUnknownKeysRecursively() {
 		String src = """
@@ -268,6 +276,18 @@ final class TableReaderAndSchemaTest {
 		TableReader badRoot = TableReader.of(TomlEdit.parse(invalid.getBytes(StandardCharsets.UTF_8)).document().tree());
 		TomlValidationException err = assertThrows(TomlValidationException.class, () -> badRoot.tableMap("groups"));
 		assertEquals(ConfigPath.of("groups", "bad"), err.path());
+
+		// [[groups]] arrays of tables are a different shape and are rejected by tableMap.
+		TableReader aotRoot = TableReader.of(TomlEdit.parse("[[groups]]\nx = 1\n".getBytes(StandardCharsets.UTF_8)).document().tree());
+		TomlValidationException aotErr = assertThrows(TomlValidationException.class, () -> aotRoot.tableMap("groups"));
+		assertEquals(ConfigPath.of("groups"), aotErr.path());
+
+		// Inline tables expose the same map shape.
+		TableReader inlineRoot = TableReader.of(TomlEdit.parse("groups = { a = { selection = \"X\" } }\n".getBytes(StandardCharsets.UTF_8)).document().tree());
+		Map<String, TableReader> inlineGroups = inlineRoot.tableMapOrEmpty("groups");
+		assertEquals(List.of("a"), List.copyOf(inlineGroups.keySet()));
+		assertEquals("X", inlineGroups.get("a").requireString("selection"));
+		assertTrue(inlineRoot.unknownKeys().isEmpty());
 	}
 
 	@Test
@@ -314,5 +334,494 @@ final class TableReaderAndSchemaTest {
 		TomlValue.Table badModel = TomlValue.table().put("enabled", TomlValue.bool(false)).put("groups", TomlValue.str("broken"));
 		assertThrows(TomlEditException.class, () -> schema.apply(doc, badModel, ReconcilePolicy.SYNC));
 		assertArrayEquals(beforeFail, doc.text());
+	}
+
+	@Test
+	void dynamicTableMaterializesEntryDefaultsAndCommentsForNewAndExistingEntries() {
+		TomlSchema entry = TomlSchema.builder()
+				.comment(ConfigPath.root(), "group entry")
+				.field(ConfigPath.of("selection"), TomlValue.str("OPTIONAL"), "player selection policy")
+				.field(ConfigPath.of("limits", "max"), TomlValue.integer(10), "max players")
+				.build();
+		TomlSchema schema = TomlSchema.builder().dynamicTable(ConfigPath.of("groups"), entry).build();
+
+		Document doc = doc("[groups.main]\n");
+		TomlValue.Table model = TomlValue.table().put("groups", TomlValue.table()
+				.put("main", TomlValue.table())
+				.put("new", TomlValue.table().put("selection", TomlValue.str("REQUIRED"))));
+
+		schema.apply(doc, model, ReconcilePolicy.INSERT_ONLY);
+		String out = text(doc);
+		assertTrue(out.contains("[groups.main]\n# player selection policy\nselection = \"OPTIONAL\""), out);
+		assertTrue(out.contains("# max players\nmax = 10"), out);
+		assertTrue(out.contains("# group entry\n[groups.new]"), out);
+		assertTrue(out.contains("# player selection policy\nselection = \"REQUIRED\""), out);
+		assertTrue(out.contains("# max players\nmax = 10"), out);
+
+		String canonical = new String(schema.canonical(model), StandardCharsets.UTF_8);
+		assertTrue(canonical.contains("# group entry\n[groups.main]"), canonical);
+		assertTrue(canonical.contains("# group entry\n[groups.new]"), canonical);
+		assertTrue(canonical.contains("# player selection policy\nselection = \"REQUIRED\""), canonical);
+	}
+
+	@Test
+	void dynamicTableModelAbsenceLeavesSectionUntouchedAndExplicitEmptyMapPrunes() {
+		TomlSchema entry = TomlSchema.builder().field(ConfigPath.of("selection"), TomlValue.str("OPTIONAL")).build();
+		TomlSchema schema = TomlSchema.builder().dynamicTable(ConfigPath.of("groups"), entry).build();
+
+		String src = "[groups.legacy]\nselection = \"X\"\nextra = 1\n";
+		Document doc = doc(src);
+		schema.apply(doc, TomlValue.table(), ReconcilePolicy.SYNC);
+		assertEquals(src, text(doc));
+
+		schema.apply(doc, TomlValue.table().put("groups", TomlValue.table()), ReconcilePolicy.SYNC);
+		assertFalse(text(doc).contains("groups.legacy"), text(doc));
+	}
+
+	@Test
+	void insertOnlyPreservesUserEntriesAndDocumentsTheirMissingDefaults() {
+		TomlSchema entry = TomlSchema.builder()
+				.comment(ConfigPath.root(), "group entry")
+				.field(ConfigPath.of("selection"), TomlValue.str("OPTIONAL"), "player selection policy")
+				.build();
+		TomlSchema schema = TomlSchema.builder().dynamicTable(ConfigPath.of("groups"), entry).build();
+
+		Document doc = doc("[groups.user]\ncustom = 1\n");
+		schema.apply(doc, TomlValue.table().put("groups", TomlValue.table()), ReconcilePolicy.INSERT_ONLY);
+		String out = text(doc);
+		assertTrue(out.contains("custom = 1"), out);
+		assertTrue(out.contains("# player selection policy\nselection = \"OPTIONAL\""), out);
+		assertFalse(out.contains("# group entry"), out);
+
+		schema.apply(doc, TomlValue.table().put("groups", TomlValue.table()), ReconcilePolicy.SYNC);
+		assertFalse(text(doc).contains("groups.user"), text(doc));
+	}
+
+	@Test
+	void nestedDynamicTablesReconcileRecursively() {
+		TomlSchema mod = TomlSchema.builder()
+				.field(ConfigPath.of("enabled"), TomlValue.bool(true), "enabled doc")
+				.build();
+		TomlSchema entry = TomlSchema.builder().dynamicTable(ConfigPath.of("mods"), mod).build();
+		TomlSchema schema = TomlSchema.builder().dynamicTable(ConfigPath.of("groups"), entry).build();
+
+		Document doc = doc("");
+		TomlValue.Table model = TomlValue.table().put("groups", TomlValue.table().put("g", TomlValue.table()
+				.put("mods", TomlValue.table().put("m", TomlValue.table().put("enabled", TomlValue.bool(false))))));
+		schema.apply(doc, model, ReconcilePolicy.SYNC);
+		String out = text(doc);
+		assertTrue(out.contains("[groups.g.mods.m]"), out);
+		assertTrue(out.contains("# enabled doc\nenabled = false"), out);
+
+		TomlValue.Table pruned = TomlValue.table().put("groups", TomlValue.table().put("g", TomlValue.table()
+				.put("mods", TomlValue.table())));
+		schema.apply(doc, pruned, ReconcilePolicy.SYNC);
+		assertFalse(text(doc).contains("mods.m"), text(doc));
+	}
+
+	@Test
+	void canonicalToleratesNonTableDynamicEntries() {
+		TomlSchema entry = TomlSchema.builder()
+				.comment(ConfigPath.root(), "group entry")
+				.field(ConfigPath.of("selection"), TomlValue.str("OPTIONAL"), "player selection policy")
+				.build();
+		TomlSchema schema = TomlSchema.builder().dynamicTable(ConfigPath.of("groups"), entry).build();
+		TomlValue.Table model = TomlValue.table().put("groups", TomlValue.table()
+				.put("valid", TomlValue.table().put("selection", TomlValue.str("REQUIRED")))
+				.put("bad", TomlValue.integer(1)));
+
+		String canonical = new String(schema.canonical(model), StandardCharsets.UTF_8);
+		assertTrue(canonical.contains("bad = 1"), canonical);
+		assertTrue(canonical.contains("# group entry\n[groups.valid]"), canonical);
+	}
+
+	@Test
+	void builderRejectsConflictingDynamicTableDeclarations() {
+		TomlSchema.Builder duplicate = TomlSchema.builder().dynamicTable(ConfigPath.of("groups"));
+		assertThrows(IllegalArgumentException.class, () -> duplicate.dynamicTable(ConfigPath.of("groups")));
+		assertThrows(IllegalArgumentException.class, () -> TomlSchema.builder()
+				.dynamicTable(ConfigPath.of("groups"))
+				.field(ConfigPath.of("groups", "fixed"), TomlValue.bool(true)));
+		assertThrows(IllegalArgumentException.class, () -> TomlSchema.builder()
+				.field(ConfigPath.of("groups", "fixed"), TomlValue.bool(true))
+				.dynamicTable(ConfigPath.of("groups")));
+		assertThrows(IllegalArgumentException.class, () -> TomlSchema.builder()
+				.dynamicTable(ConfigPath.of("groups", "nested"))
+				.dynamicTable(ConfigPath.of("groups")));
+		assertThrows(IllegalArgumentException.class, () -> TomlSchema.builder()
+				.field(ConfigPath.of("scalar"), TomlValue.bool(true))
+				.field(ConfigPath.of("scalar", "nested"), TomlValue.bool(true)));
+		assertDoesNotThrow(() -> TomlSchema.builder().comment(ConfigPath.root(), "sub-schema header").build());
+	}
+
+	@Test
+	void applyUsesModelValueForMissingDeclaredField() {
+		TomlSchema schema = TomlSchema.builder()
+				.field(ConfigPath.of("x"), TomlValue.integer(1), "x doc")
+				.build();
+		Document doc = doc("");
+		schema.apply(doc, TomlValue.table().put("x", TomlValue.integer(7)), ReconcilePolicy.SYNC);
+		assertTrue(text(doc).contains("# x doc\nx = 7"), text(doc));
+	}
+
+	@Test
+	void entrySchemaCommentsMaterializeVirtualSectionHeaders() {
+		TomlSchema entry = TomlSchema.builder()
+				.comment(ConfigPath.of("meta"), "meta header")
+				.field(ConfigPath.of("meta", "deep", "x"), TomlValue.integer(1), "x doc")
+				.build();
+		TomlSchema schema = TomlSchema.builder().dynamicTable(ConfigPath.of("groups"), entry).build();
+		Document doc = doc("");
+		TomlValue.Table model = TomlValue.table().put("groups", TomlValue.table().put("a", TomlValue.table()
+				.put("meta", TomlValue.table().put("deep", TomlValue.table().put("x", TomlValue.integer(1))))));
+
+		schema.apply(doc, model, ReconcilePolicy.SYNC);
+		String out = text(doc);
+		assertTrue(out.contains("# meta header\n[groups.a.meta]"), out);
+		assertTrue(out.contains("[groups.a.meta.deep]\n# x doc\nx = 1"), out);
+	}
+
+	@Test
+	void dynamicTableWithoutEntrySchemaInsertAndSyncsAtNestedPath() {
+		TomlSchema schema = TomlSchema.builder().dynamicTable(ConfigPath.of("a", "b")).build();
+		Document doc = doc("[a]\nkeep = 1\n");
+		TomlValue.Table model = TomlValue.table().put("a", TomlValue.table().put("b", TomlValue.table()
+				.put("x", TomlValue.table().put("v", TomlValue.integer(1)))
+				.put("y", TomlValue.table().put("v", TomlValue.integer(2)))));
+
+		schema.apply(doc, model, ReconcilePolicy.INSERT_ONLY);
+		String out = text(doc);
+		assertTrue(out.contains("[a]\nkeep = 1"), out);
+		assertTrue(out.contains("[a.b.x]\nv = 1"), out);
+		assertTrue(out.contains("[a.b.y]\nv = 2"), out);
+
+		TomlValue.Table pruned = TomlValue.table().put("a", TomlValue.table().put("b", TomlValue.table()
+				.put("x", TomlValue.table().put("v", TomlValue.integer(1)))));
+		schema.apply(doc, pruned, ReconcilePolicy.SYNC);
+		out = text(doc);
+		assertTrue(out.contains("[a.b.x]"), out);
+		assertFalse(out.contains("[a.b.y]"), out);
+	}
+
+	@Test
+	void rawAndConsumeTreatWholeSubtreesAsKnown() {
+		String src = """
+				[groups.a]
+				x = 1
+				unknown = 2
+
+				[other]
+				y = 3
+				z = 4
+				""";
+
+		TableReader consumed = TableReader.of(doc(src).tree());
+		consumed.consume("groups");
+		assertEquals(List.of(ConfigPath.of("other")), consumed.unknownKeys());
+
+		TableReader raw = TableReader.of(doc(src).tree());
+		assertNotNull(raw.raw("groups"));
+		assertEquals(List.of(ConfigPath.of("other")), raw.unknownKeys());
+
+		TableReader opened = TableReader.of(doc(src).tree());
+		TableReader groupA = opened.table("groups").orElseThrow().table("a").orElseThrow();
+		groupA.consume("x");
+		assertEquals(List.of(ConfigPath.of("groups", "a", "unknown"), ConfigPath.of("other")), opened.unknownKeys());
+	}
+
+	@Test
+	void editAndValidationExceptionsSharePathAwareBase() {
+		TomlException validation = assertThrows(TomlException.class, () -> {
+			TableReader reader = TableReader.of(doc("x = 1\n").tree());
+			reader.requireString("x");
+		});
+		assertEquals(ConfigPath.of("x"), validation.path());
+
+		TomlException edit = assertThrows(TomlException.class,
+				() -> doc("").set(ConfigPath.of("missing"), TomlValue.integer(1)));
+		assertEquals(ConfigPath.of("missing"), edit.path());
+	}
+
+	@Test
+	void builderRejectsDuplicateFieldsButAllowsTableDefaultsWithRefinements() {
+		TomlSchema.Builder duplicate = TomlSchema.builder().field(ConfigPath.of("x"), TomlValue.integer(1));
+		assertThrows(IllegalArgumentException.class, () -> duplicate.field(ConfigPath.of("x"), TomlValue.integer(2)));
+
+		TomlSchema refined = TomlSchema.builder()
+				.field(ConfigPath.of("t"), TomlValue.table().put("a", TomlValue.integer(1)))
+				.field(ConfigPath.of("t", "b"), TomlValue.integer(2))
+				.build();
+		TomlValue.Table tree = refined.defaultTree().getTable("t").orElseThrow();
+		assertEquals(TomlValue.integer(1), tree.get("a"));
+		assertEquals(TomlValue.integer(2), tree.get("b"));
+	}
+
+	@Test
+	void builderRejectsCyclicAndOverlyDeepDefaults() {
+		TomlValue.Table cyclicTable = TomlValue.table();
+		cyclicTable.put("self", cyclicTable);
+		assertThrows(IllegalArgumentException.class, () -> TomlSchema.builder().field(ConfigPath.of("a"), cyclicTable));
+
+		TomlValue.Array cyclicArray = TomlValue.array();
+		cyclicArray.add(cyclicArray);
+		assertThrows(IllegalArgumentException.class, () -> TomlSchema.builder().field(ConfigPath.of("a"), cyclicArray));
+
+		TomlValue.Table deep = TomlValue.table();
+		TomlValue.Table current = deep;
+		for (int i = 0; i < TomlParser.MAX_DEPTH + 5; i++) {
+			TomlValue.Table next = TomlValue.table();
+			current.put("n", next);
+			current = next;
+		}
+		assertThrows(IllegalArgumentException.class, () -> TomlSchema.builder().field(ConfigPath.of("deep"), deep));
+
+		// Shared but acyclic values are valid and copied independently.
+		TomlValue.Table shared = TomlValue.table().put("x", TomlValue.integer(1));
+		TomlValue.Table dag = TomlValue.table().put("a", shared).put("b", shared);
+		TomlValue.Table defaults = TomlSchema.builder().field(ConfigPath.of("dag"), dag).build().defaultTree();
+		assertEquals(TomlValue.integer(1), defaults.getTable("dag").orElseThrow().getTable("a").orElseThrow().get("x"));
+		assertEquals(TomlValue.integer(1), defaults.getTable("dag").orElseThrow().getTable("b").orElseThrow().get("x"));
+		// Failed field declaration must not pollute the builder with orphan intermediate nodes.
+		TomlSchema.Builder isolated = TomlSchema.builder();
+		assertThrows(IllegalArgumentException.class, () -> isolated.field(ConfigPath.of("bad", "nested"), cyclicTable));
+		assertDoesNotThrow(() -> isolated.dynamicTable(ConfigPath.of("bad")).build());
+
+		// Combined path depth + value depth must not exceed MAX_DEPTH; exact MAX_DEPTH is valid.
+		TomlValue.Table depth254 = TomlValue.table();
+		TomlValue.Table cur = depth254;
+		for (int i = 0; i < TomlParser.MAX_DEPTH - 2; i++) {
+			TomlValue.Table next = TomlValue.table();
+			cur.put("n", next);
+			cur = next;
+		}
+		assertDoesNotThrow(() -> TomlSchema.builder().field(ConfigPath.of("a", "b"), depth254).build().canonical());
+		assertThrows(IllegalArgumentException.class,
+				() -> TomlSchema.builder().field(ConfigPath.of("a", "b", "c"), depth254));
+	}
+
+	@Test
+	void applyRejectsCyclicModelWithoutTouchingDocument() {
+		TomlSchema schema = TomlSchema.builder().field(ConfigPath.of("x"), TomlValue.integer(1)).build();
+		Document doc = doc("x = 1\n");
+		byte[] before = doc.text();
+		TomlValue.Table cyclic = TomlValue.table();
+		cyclic.put("self", cyclic);
+
+		TomlException err = assertThrows(TomlEditException.class, () -> schema.apply(doc, cyclic, ReconcilePolicy.SYNC));
+		assertNotNull(err.getMessage());
+		assertArrayEquals(before, doc.text());
+	}
+
+	@Test
+	void applyDoesNotInsertModelOnlyKeysOutsideDynamicSections() {
+		TomlSchema schema = TomlSchema.builder().field(ConfigPath.of("a", "x"), TomlValue.integer(0)).build();
+		Document doc = doc("[a]\nx = 1\n");
+		TomlValue.Table model = TomlValue.table().put("a", TomlValue.table()
+				.put("x", TomlValue.integer(2))
+				.put("model-only", TomlValue.integer(3)));
+
+		schema.apply(doc, model, ReconcilePolicy.SYNC);
+		String out = text(doc);
+		assertTrue(out.contains("x = 2"), out);
+		assertFalse(out.contains("model-only"), out);
+	}
+
+	@Test
+	void applyDoesNotRetrofitBannerOrStaticSectionComments() {
+		TomlSchema schema = TomlSchema.builder()
+				.banner("Banner")
+				.comment(ConfigPath.of("network"), "Network settings")
+				.field(ConfigPath.of("network", "port"), TomlValue.integer(1), "port doc")
+				.build();
+		String src = "[network]\n# custom\nport = 2\n";
+		Document doc = doc(src);
+
+		schema.apply(doc, doc.tree(), ReconcilePolicy.SYNC);
+		assertEquals(src, text(doc));
+
+		String canonical = new String(schema.canonical(), StandardCharsets.UTF_8);
+		assertTrue(canonical.startsWith("# Banner\n"), canonical);
+		assertTrue(canonical.contains("# Network settings\n[network]\n"), canonical);
+		assertTrue(canonical.contains("# port doc\nport = 1"), canonical);
+	}
+
+	@Test
+	void staticSectionCommentsMaterializeWhenCreatedAndNeverRetrofitWhenExisting() {
+		TomlSchema schema = TomlSchema.builder()
+				.comment(ConfigPath.of("outer"), "outer section doc")
+				.field(ConfigPath.of("outer", "inner"), TomlValue.integer(1), "inner doc")
+				.build();
+
+		Document emptyEnsure = doc("");
+		schema.ensureDefaults(emptyEnsure);
+		assertEquals("# outer section doc\n[outer]\n# inner doc\ninner = 1\n", text(emptyEnsure));
+
+		Document emptyApply = doc("");
+		schema.apply(emptyApply, TomlValue.table(), ReconcilePolicy.SYNC);
+		assertEquals("# outer section doc\n[outer]\n# inner doc\ninner = 1\n", text(emptyApply));
+
+		// Intermediate section comment in a deeper hierarchy is also materialized when absent.
+		TomlSchema deep = TomlSchema.builder()
+				.comment(ConfigPath.of("a"), "a doc")
+				.comment(ConfigPath.of("a", "b"), "b doc")
+				.field(ConfigPath.of("a", "b", "c"), TomlValue.integer(1), "c doc")
+				.build();
+
+		Document deepEmpty = doc("");
+		deep.ensureDefaults(deepEmpty);
+		assertEquals("# a doc\n[a]\n\n# b doc\n[a.b]\n# c doc\nc = 1\n", text(deepEmpty));
+
+		// When [a] already exists, only the newly created [a.b] gets its section comment.
+		Document partial = doc("[a]\nkeep = true\n");
+		deep.apply(partial, partial.tree(), ReconcilePolicy.SYNC);
+		String partialOut = text(partial);
+		assertFalse(partialOut.contains("# a doc"), partialOut);
+		assertTrue(partialOut.contains("# b doc\n[a.b]\n# c doc\nc = 1\n"), partialOut);
+
+		// Sub-schema root comment is emitted when materializing a missing prefix, not retrofitted on existing.
+		TomlSchema sub = TomlSchema.builder()
+				.comment(ConfigPath.root(), "sub header")
+				.field(ConfigPath.of("x"), TomlValue.integer(7), "x doc")
+				.build();
+		Document missingPrefix = doc("");
+		sub.ensureDefaults(missingPrefix, ConfigPath.of("groups", "alpha"));
+		assertEquals("# sub header\n[groups.alpha]\n# x doc\nx = 7\n", text(missingPrefix));
+
+		Document existingPrefix = doc("[groups.alpha]\nkeep = 1\n");
+		sub.ensureDefaults(existingPrefix, ConfigPath.of("groups", "alpha"));
+		String existingOut = text(existingPrefix);
+		assertFalse(existingOut.contains("# sub header"), existingOut);
+		assertTrue(existingOut.contains("# x doc\nx = 7\n"), existingOut);
+	}
+
+	@Test
+	void commentOverridesLastWinsEvenAfterFieldDeclaration() {
+		TomlSchema afterField = TomlSchema.builder()
+				.field(ConfigPath.of("port"), TomlValue.integer(25565), "first")
+				.comment(ConfigPath.of("port"), "second")
+				.build();
+		assertEquals("# second\nport = 25565\n", new String(afterField.canonical(), StandardCharsets.UTF_8));
+
+		TomlSchema beforeField = TomlSchema.builder()
+				.comment(ConfigPath.of("port"), "kept")
+				.field(ConfigPath.of("port"), TomlValue.integer(25565))
+				.build();
+		assertEquals("# kept\nport = 25565\n", new String(beforeField.canonical(), StandardCharsets.UTF_8));
+	}
+
+	@Test
+	void dynamicEntryMergesModelMembersAndMissingSchemaDefaultsInSameSubtable() {
+		TomlSchema entry = TomlSchema.builder()
+				.comment(ConfigPath.root(), "group header")
+				.comment(ConfigPath.of("meta"), "meta header")
+				.field(ConfigPath.of("meta", "deep", "x"), TomlValue.integer(1), "x doc")
+				.field(ConfigPath.of("meta", "deep", "y"), TomlValue.integer(2), "y doc")
+				.build();
+		TomlSchema schema = TomlSchema.builder()
+				.comment(ConfigPath.of("groups"), "groups header")
+				.dynamicTable(ConfigPath.of("groups"), entry)
+				.build();
+
+		Document doc = doc("");
+		TomlValue.Table model = TomlValue.table().put("groups", TomlValue.table().put("a", TomlValue.table()
+				.put("meta", TomlValue.table().put("deep", TomlValue.table().put("x", TomlValue.integer(99))))));
+
+		schema.apply(doc, model, ReconcilePolicy.SYNC);
+		String out = text(doc);
+		assertTrue(out.contains("# groups header\n[groups]"), out);
+		assertTrue(out.contains("# group header\n[groups.a]"), out);
+		assertTrue(out.contains("# meta header\n[groups.a.meta]"), out);
+		assertTrue(out.contains("[groups.a.meta.deep]\n# x doc\nx = 99\n# y doc\ny = 2\n"), out);
+
+		// Idempotence: second apply changes zero bytes.
+		byte[] once = doc.text();
+		schema.apply(doc, model, ReconcilePolicy.SYNC);
+		assertArrayEquals(once, doc.text());
+	}
+
+	@Test
+	void readerRequireTableAccessorsLongListDefaultAndInvertedBoundsWork() {
+		String src = """
+				[net]
+				port = 8080
+
+				[[servers]]
+				host = "a"
+
+				[groups.main]
+				enabled = true
+				""";
+		TableReader r = TomlEdit.parse(src).document().reader();
+		assertEquals(8080, r.requireTable("net").requireInt("port"));
+		assertEquals("a", r.requireTableList("servers").get(0).requireString("host"));
+		assertTrue(r.requireTableMap("groups").get("main").requireBool("enabled"));
+		assertEquals(List.of(10L, 20L), r.longList("missing-nums", List.of(10L, 20L)));
+		assertTrue(r.unknownKeys().isEmpty());
+
+		assertEquals(ConfigPath.of("absent"), assertThrows(TomlValidationException.class, () -> r.requireTable("absent")).path());
+		assertEquals(ConfigPath.of("absent"), assertThrows(TomlValidationException.class, () -> r.requireTableList("absent")).path());
+		assertEquals(ConfigPath.of("absent"), assertThrows(TomlValidationException.class, () -> r.requireTableMap("absent")).path());
+
+		assertThrows(IllegalArgumentException.class, () -> r.intVal("x", 0, 10, 5));
+		assertThrows(IllegalArgumentException.class, () -> r.longVal("x", 0L, 10L, 5L));
+		assertThrows(IllegalArgumentException.class, () -> r.doubleVal("x", 0.0, 2.0, 1.0));
+		assertThrows(IllegalArgumentException.class, () -> r.requireDouble("x", Double.NaN, 1.0));
+	}
+
+	@Test
+	void applyReplacesScalarAtStaticSectionOrDynamicTableWithoutLeakingModelOnlyKeys() {
+		TomlSchema entry = TomlSchema.builder()
+				.comment(ConfigPath.root(), "entry header")
+				.field(ConfigPath.of("enabled"), TomlValue.bool(true), "enabled doc")
+				.build();
+		TomlSchema schema = TomlSchema.builder()
+				.comment(ConfigPath.of("outer"), "outer doc")
+				.field(ConfigPath.of("outer", "x"), TomlValue.integer(0), "x doc")
+				.comment(ConfigPath.of("groups"), "groups doc")
+				.dynamicTable(ConfigPath.of("groups"), entry)
+				.build();
+
+		Document doc = doc("outer = 42\ngroups = 99\n");
+		TomlValue.Table model = TomlValue.table()
+				.put("outer", TomlValue.table()
+						.put("x", TomlValue.integer(7))
+						.put("model-only", TomlValue.integer(9)))
+				.put("groups", TomlValue.table()
+						.put("main", TomlValue.table().put("enabled", TomlValue.bool(false))));
+
+		schema.apply(doc, model, ReconcilePolicy.SYNC);
+		String out = doc.textString();
+		assertTrue(out.contains("# outer doc\n[outer]\n# x doc\nx = 7\n"), out);
+		assertFalse(out.contains("model-only"), out);
+		assertTrue(out.contains("# groups doc\n[groups]\n"), out);
+		assertTrue(out.contains("# entry header\n[groups.main]\n# enabled doc\nenabled = false\n"), out);
+		assertEquals(new String(schema.canonical(), StandardCharsets.UTF_8), schema.canonicalString());
+		assertEquals(new String(schema.canonical(model), StandardCharsets.UTF_8), schema.canonicalString(model));
+	}
+
+	@Test
+	void readerIntListEnumListAndRequireListHelpersValidateElementsWithExactPaths() {
+		String src = """
+				ports = [80, 443]
+				overflow = [1, 999999999999]
+				modes = ["http", "my-mode"]
+				bad-modes = ["http", "nope"]
+				tags = ["a", "b"]
+				nums = [10, 20]
+				""";
+		TableReader r = TomlEdit.parse(src).document().reader();
+		assertEquals(List.of(80, 443), r.intList("ports", List.of()));
+		assertEquals(List.of(1, 2), r.intList("absent-ints", List.of(1, 2)));
+		assertEquals(ConfigPath.of("overflow", 1), assertThrows(TomlValidationException.class, () -> r.intList("overflow")).path());
+
+		assertEquals(List.of(Mode.HTTP, Mode.MY_MODE), r.enumList("modes", Mode.class, List.of()));
+		assertEquals(List.of(Mode.HTTP), r.enumList("absent-modes", Mode.class, List.of(Mode.HTTP)));
+		assertEquals(ConfigPath.of("bad-modes", 1), assertThrows(TomlValidationException.class, () -> r.enumList("bad-modes", Mode.class)).path());
+
+		assertEquals(List.of("a", "b"), r.requireStringList("tags"));
+		assertEquals(List.of(10L, 20L), r.requireLongList("nums"));
+		assertEquals(ConfigPath.of("missing"), assertThrows(TomlValidationException.class, () -> r.requireStringList("missing")).path());
+		assertEquals(ConfigPath.of("missing"), assertThrows(TomlValidationException.class, () -> r.requireLongList("missing")).path());
+		assertTrue(r.unknownKeys().isEmpty());
 	}
 }

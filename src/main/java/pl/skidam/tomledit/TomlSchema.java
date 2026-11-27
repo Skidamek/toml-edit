@@ -1,5 +1,6 @@
 package pl.skidam.tomledit;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -7,26 +8,35 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Declarative schema of default values and comments for fresh canonical generation and lossless
+ * Declarative schema of defaults and comments for fresh canonical generation and lossless
  * convergence of existing {@link Document}s.
  *
+ * <p>A schema is an immutable tree of keyed nodes. Each node can carry a default value, a comment
+ * used both for canonical output and when the value or section is materialized, and a dynamic
+ * map-of-tables entry schema ({@link Builder#dynamicTable(ConfigPath, TomlSchema)}).
+ *
  * <p>A {@code TomlSchema} can describe a full document (with an optional top-of-file banner) or a
- * reusable sub-table (for example, a dynamic section repeated under multiple paths) using the
- * {@code prefix} overloads {@link #ensureDefaults(Document, ConfigPath)} and
- * {@link #addCommentsTo(Comments.Builder, ConfigPath)}, or registered with
- * {@link Builder#dynamicTable(ConfigPath, TomlSchema)}.
+ * reusable sub-table, such as a single dynamic section entry. The {@code prefix} overloads
+ * {@link #ensureDefaults(Document, ConfigPath)} and {@link #addCommentsTo(Comments.Builder, ConfigPath)}
+ * apply a sub-schema manually at a known path. A root-path comment on a sub-schema is emitted above
+ * the section header where that schema is attached, so dynamic entry headers and materialized
+ * sub-schema headers can be documented.
+ *
+ * <p>This type declares defaults, comments, and dynamic shape; it is not a validator. Use
+ * {@link TableReader} for typed reads, required-key checks, and unknown-key reporting.
+ *
+ * <p>Banners are part of canonical generation only and are never prepended to an existing document.
+ * During {@link #ensureDefaults(Document)} and {@link #apply(Document, TomlValue.Table, ReconcilePolicy)},
+ * declared field and section comments are attached whenever the corresponding value or section is
+ * newly materialized; existing nodes and their comments are never replaced or retrofitted.
  */
 public final class TomlSchema {
 	private final String banner;
-	private final Map<ConfigPath, FieldSpec> fields;
-	private final Map<ConfigPath, String> sectionComments;
-	private final List<DynamicTableSpec> dynamicTables;
+	private final Node root;
 
-	private TomlSchema(String banner, Map<ConfigPath, FieldSpec> fields, Map<ConfigPath, String> sectionComments, List<DynamicTableSpec> dynamicTables) {
+	private TomlSchema(String banner, Node root) {
 		this.banner = banner;
-		this.fields = Collections.unmodifiableMap(fields);
-		this.sectionComments = Collections.unmodifiableMap(sectionComments);
-		this.dynamicTables = List.copyOf(dynamicTables);
+		this.root = root;
 	}
 
 	/**
@@ -45,11 +55,9 @@ public final class TomlSchema {
 	 * @return default semantic table
 	 */
 	public TomlValue.Table defaultTree() {
-		TomlValue.Table root = TomlValue.table();
-		for (FieldSpec spec : fields.values()) {
-			putNested(root, spec.path, deepCopy(spec.defaultValue));
-		}
-		return root;
+		TomlValue.Table rootTable = TomlValue.table();
+		addDefaults(root, rootTable);
+		return rootTable;
 	}
 
 	/**
@@ -66,8 +74,9 @@ public final class TomlSchema {
 	}
 
 	/**
-	 * Appends all section and field comments declared in this schema to {@code builder}, prefixed
-	 * with {@code prefix}. Useful for documenting dynamic sub-tables without reflection.
+	 * Appends all comments declared in this schema to {@code builder}, prefixed with {@code prefix}.
+	 * A root-path comment is appended only when {@code prefix} is not the document root, which is
+	 * what makes it usable as a dynamic entry header comment.
 	 *
 	 * @param builder destination comments builder
 	 * @param prefix path prefix (use {@link ConfigPath#root()} for top-level)
@@ -75,28 +84,22 @@ public final class TomlSchema {
 	public void addCommentsTo(Comments.Builder builder, ConfigPath prefix) {
 		Objects.requireNonNull(builder, "builder");
 		Objects.requireNonNull(prefix, "prefix");
-		for (var entry : sectionComments.entrySet()) {
-			builder.put(prefix.concat(entry.getKey()), entry.getValue());
-		}
-		for (FieldSpec spec : fields.values()) {
-			if (spec.comment != null) {
-				builder.put(prefix.concat(spec.path), spec.comment);
-			}
-		}
+		addDeclaredComments(root, builder, prefix);
 	}
 
 	/**
-	 * Generates canonical TOML bytes for {@link #defaultTree()} with {@link #comments()}.
+	 * Generates canonical TOML bytes for {@link #defaultTree()} with this schema's comments.
 	 *
 	 * @return UTF-8 canonical TOML bytes
 	 */
 	public byte[] canonical() {
-		return TomlEdit.canonical(defaultTree(), comments());
+		TomlValue.Table model = defaultTree();
+		return TomlEdit.canonical(model, commentsFor(model));
 	}
 
 	/**
-	 * Generates canonical TOML bytes for {@code model} with {@link #comments()} and any
-	 * {@link Builder#dynamicTable(ConfigPath, TomlSchema)} entry comments.
+	 * Generates canonical TOML bytes for {@code model} with this schema's comments, including
+	 * entry comments declared by {@link Builder#dynamicTable(ConfigPath, TomlSchema)}.
 	 *
 	 * @param model root table to serialize
 	 * @return UTF-8 canonical TOML bytes
@@ -106,26 +109,34 @@ public final class TomlSchema {
 		return TomlEdit.canonical(model, commentsFor(model));
 	}
 
-	private Comments commentsFor(TomlValue.Table model) {
-		Comments.Builder builder = Comments.builder();
-		if (banner != null) builder.banner(banner);
-		addCommentsTo(builder, ConfigPath.root());
-		for (DynamicTableSpec spec : dynamicTables) {
-			if (spec.entrySchema() == null) continue;
-			TomlValue.Table map = tableAt(model, spec.path());
-			if (map == null) continue;
-			for (var entry : map.members().entrySet()) {
-				if (entry.getValue() instanceof TomlValue.Table) {
-					spec.entrySchema().addCommentsTo(builder, spec.path().appended(entry.getKey()));
-				}
-			}
-		}
-		return builder.build();
+	/**
+	 * Generates canonical TOML text for {@link #defaultTree()} with this schema's comments.
+	 *
+	 * @return canonical TOML text
+	 */
+	public String canonicalString() {
+		TomlValue.Table model = defaultTree();
+		return TomlEdit.canonicalString(model, commentsFor(model));
+	}
+
+	/**
+	 * Generates canonical TOML text for {@code model} with this schema's comments, including
+	 * entry comments declared by {@link Builder#dynamicTable(ConfigPath, TomlSchema)}.
+	 *
+	 * @param model root table to serialize
+	 * @return canonical TOML text
+	 */
+	public String canonicalString(TomlValue.Table model) {
+		Objects.requireNonNull(model, "model");
+		return TomlEdit.canonicalString(model, commentsFor(model));
 	}
 
 	/**
 	 * Materializes every declared field that is absent from {@code doc} with its default value and
-	 * optional comment. Existing fields and their comments are left untouched.
+	 * declared field/section comments. Existing fields, sections, and their comments are left
+	 * untouched. Dynamic sections are only materialized by
+	 * {@link #apply(Document, TomlValue.Table, ReconcilePolicy)} because they need a model to define
+	 * their entries.
 	 *
 	 * @param doc target document
 	 */
@@ -135,7 +146,8 @@ public final class TomlSchema {
 
 	/**
 	 * Atomically materializes every declared field that is absent under {@code prefix} in {@code doc}
-	 * with its default value and optional comment. Existing fields and their comments are left untouched.
+	 * with its default value and declared field/section comments. Existing fields, sections, and
+	 * their comments are left untouched. Dynamic sections are not materialized by this method.
 	 *
 	 * @param doc target document
 	 * @param prefix path prefix for this schema
@@ -143,184 +155,414 @@ public final class TomlSchema {
 	public void ensureDefaults(Document doc, ConfigPath prefix) {
 		Objects.requireNonNull(doc, "doc");
 		Objects.requireNonNull(prefix, "prefix");
-		doc.atomicEdit(() -> ensureDefaultsUnchecked(doc.cst(), prefix));
+		doc.atomicEdit(() -> {
+			TomlValue currentVal = Cst.toTable(doc.cst()).get(prefix);
+			if (currentVal != null && !(currentVal instanceof TomlValue.Table)) {
+				throw new TomlEditException("ancestor is not a table: " + prefix, prefix);
+			}
+			TomlValue.Table currentSub = currentVal instanceof TomlValue.Table table ? table : null;
+			ConvergencePlan plan = plan(currentSub, prefix, null, ReconcilePolicy.INSERT_ONLY);
+			DocumentEditor.materialize(doc.cst(), prefix, plan.additions(), plan.comments());
+		});
 	}
 
 	/**
-	 * Atomically reconciles {@code doc} against {@code model} with {@code policy}, materializes
-	 * any missing declared defaults, and synchronizes any registered
-	 * {@link Builder#dynamicTable(ConfigPath, TomlSchema)} sections (adding absent dynamic entries
-	 * and sparse fields, and under {@link ReconcilePolicy#SYNC} removing entries absent from
-	 * {@code model}).
+	 * Atomically converges {@code doc} toward {@code model} and this schema:
+	 * <ul>
+	 *   <li>existing values and arrays are reconciled with {@code DocumentEditor.reconcile};</li>
+	 *   <li>missing declared fields take the model value when present, otherwise the schema default,
+	 *       with declared field and section comments on newly materialized nodes;</li>
+	 *   <li>a dynamic section is managed only when {@code model} contains its path. Entries absent
+	 *       from the model are removed under {@link ReconcilePolicy#SYNC} and preserved under
+	 *       {@link ReconcilePolicy#INSERT_ONLY}; entries present in the model receive missing model
+	 *       members and entry-schema defaults.</li>
+	 * </ul>
+	 *
+	 * <p>Keys present only in {@code model} are not inserted outside dynamic sections; declare them
+	 * as schema fields or materialize them explicitly with {@link Document#ensure}. Extra document
+	 * keys are never removed, except stale dynamic entries under {@link ReconcilePolicy#SYNC}.
 	 *
 	 * @param doc target document
 	 * @param model updated semantic model
 	 * @param policy reconciliation strategy
+	 * @throws TomlEditException if {@code model} contains a cycle, exceeds the maximum TOML nesting
+	 *                           depth, or conflicts with the document structure
 	 */
 	public void apply(Document doc, TomlValue.Table model, ReconcilePolicy policy) {
 		Objects.requireNonNull(doc, "doc");
 		Objects.requireNonNull(model, "model");
 		Objects.requireNonNull(policy, "policy");
+		TomlTrees.validateForEdit(model, 0);
 		doc.atomicEdit(() -> {
-			DocumentEditor.reconcile(doc.cst(), model, policy);
-			ensureDefaultsUnchecked(doc.cst(), ConfigPath.root());
-			reconcileDynamicTablesUnchecked(doc.cst(), model, policy);
+			TomlValue.Table before = Cst.toTable(doc.cst());
+			ConvergencePlan plan = plan(before, ConfigPath.root(), model, policy);
+			for (ConfigPath removal : plan.removals()) {
+				DocumentEditor.remove(doc.cst(), removal);
+			}
+			TomlValue.Table reconcileBase = plan.removals().isEmpty() ? before : Cst.toTable(doc.cst());
+			DocumentEditor.reconcile(doc.cst(), reconcileBase, model, policy);
+			DocumentEditor.materialize(doc.cst(), ConfigPath.root(), plan.additions(), plan.comments());
 		});
 	}
 
-	private void ensureDefaultsUnchecked(Cst.Doc cst, ConfigPath prefix) {
-		for (FieldSpec spec : fields.values()) {
-			DocumentEditor.ensure(cst, prefix.concat(spec.path), deepCopy(spec.defaultValue), spec.comment);
+	// ------------------------------------------------------------------ pure convergence planner
+
+	private record ConvergencePlan(List<ConfigPath> removals, TomlValue.Table additions, Comments comments) {}
+
+	private ConvergencePlan plan(TomlValue.Table currentDoc, ConfigPath prefix, TomlValue.Table model, ReconcilePolicy policy) {
+		List<ConfigPath> removals = new ArrayList<>();
+		TomlValue.Table additions = TomlValue.table();
+		Comments.Builder comments = Comments.builder();
+		planNode(root, currentDoc, model, prefix, policy, additions, comments, removals);
+		if (currentDoc == null && !prefix.isRoot() && root.comment() != null && !additions.isEmpty()) {
+			comments.put(prefix, root.comment());
 		}
+		return new ConvergencePlan(removals, additions, comments.build());
 	}
 
-	private void reconcileDynamicTablesUnchecked(Cst.Doc cst, TomlValue.Table model, ReconcilePolicy policy) {
-		if (dynamicTables.isEmpty()) return;
-		TomlValue.Table currentRoot = Cst.toTable(cst);
-		for (DynamicTableSpec spec : dynamicTables) {
-			TomlValue.Table modelMap = tableAt(model, spec.path());
-			TomlValue.Table currentMap = tableAt(currentRoot, spec.path());
-			if (policy == ReconcilePolicy.SYNC && currentMap != null) {
-				for (String existingKey : currentMap.members().keySet()) {
-					if (modelMap == null || !modelMap.containsKey(existingKey)) {
-						DocumentEditor.remove(cst, spec.path().appended(existingKey));
-					}
-				}
-			}
-			if (modelMap == null) continue;
-			for (var entry : modelMap.members().entrySet()) {
-				ConfigPath entryPath = spec.path().appended(entry.getKey());
-				TomlValue modelVal = entry.getValue();
-				if (CstNavigator.resolve(cst, entryPath) == null) {
-					DocumentEditor.ensure(cst, entryPath, deepCopy(modelVal), null);
-					if (spec.entrySchema() != null && modelVal instanceof TomlValue.Table sub) {
-						applyEntrySchemaComments(cst, entryPath, ConfigPath.root(), sub, spec.entrySchema());
-					}
-				} else if (modelVal instanceof TomlValue.Table modelSub) {
-					ensureModelMembers(cst, entryPath, ConfigPath.root(), modelSub, spec.entrySchema());
-				}
-			}
-		}
-	}
-
-	private static void ensureModelMembers(Cst.Doc cst, ConfigPath absPrefix, ConfigPath relPrefix, TomlValue.Table modelSub, TomlSchema entrySchema) {
-		for (var entry : modelSub.members().entrySet()) {
+	private void planNode(Node node, TomlValue.Table currentDoc, TomlValue.Table model, ConfigPath abs,
+			ReconcilePolicy policy, TomlValue.Table additions, Comments.Builder comments, List<ConfigPath> removals) {
+		for (Map.Entry<String, Node> entry : node.children().entrySet()) {
 			String key = entry.getKey();
-			TomlValue val = entry.getValue();
-			ConfigPath abs = absPrefix.appended(key);
-			ConfigPath rel = relPrefix.appended(key);
-			if (CstNavigator.resolve(cst, abs) == null) {
-				String comment = entrySchema != null ? entrySchema.commentFor(rel) : null;
-				DocumentEditor.ensure(cst, abs, deepCopy(val), comment);
-				if (entrySchema != null && val instanceof TomlValue.Table nested) {
-					applyEntrySchemaComments(cst, abs, rel, nested, entrySchema);
+			Node child = entry.getValue();
+			ConfigPath childAbs = abs.appended(key);
+			TomlValue docVal = currentDoc == null ? null : currentDoc.get(key);
+			TomlValue modelVal = model == null ? null : model.get(key);
+
+			if (child.dynamic()) {
+				if (modelVal != null) {
+					planDynamic(child, key, docVal, modelVal, childAbs, policy, additions, comments, removals);
 				}
-			} else if (val instanceof TomlValue.Table nested) {
-				ensureModelMembers(cst, abs, rel, nested, entrySchema);
+				continue;
 			}
-		}
-	}
 
-	private static void applyEntrySchemaComments(Cst.Doc cst, ConfigPath absPrefix, ConfigPath relPrefix, TomlValue.Table table, TomlSchema entrySchema) {
-		for (var entry : table.members().entrySet()) {
-			String key = entry.getKey();
-			TomlValue val = entry.getValue();
-			ConfigPath abs = absPrefix.appended(key);
-			ConfigPath rel = relPrefix.appended(key);
-			String comment = entrySchema.commentFor(rel);
-			if (comment != null) {
-				CstNavigator.Target target = CstNavigator.resolve(cst, abs);
-				if (target instanceof CstNavigator.EntryTarget || target instanceof CstNavigator.SectionTarget || target instanceof CstNavigator.ArrayOfTablesTarget) {
-					CstEntryEditor.setComment(cst, abs, comment);
+			if (child.defaultValue() != null) {
+				if (docVal == null) {
+					TomlValue source = modelVal != null ? modelVal : child.defaultValue();
+					TomlValue base;
+					if (child.comment() != null) comments.put(childAbs, child.comment());
+					if (child.hasChildren() && source instanceof TomlValue.Table sourceTbl) {
+						TomlValue.Table baseTbl = TomlValue.table();
+						planDynamicEntryModelMembers(child, null, sourceTbl, childAbs, baseTbl, comments);
+						TomlValue.Table refined = TomlValue.table();
+						planNode(child, baseTbl, modelVal instanceof TomlValue.Table mt ? mt : null,
+								childAbs, policy, refined, comments, removals);
+						mergeInto(baseTbl, refined);
+						base = baseTbl;
+					} else {
+						base = TomlTrees.deepCopy(source);
+					}
+					additions.put(key, base);
+				} else if (child.hasChildren()) {
+					planChildrenIntoExisting(child, key, docVal, modelVal, childAbs, policy, additions, comments, removals);
+				}
+				continue;
+			}
+
+			if (child.hasChildren()) {
+				if (docVal == null) {
+					TomlValue.Table childAdditions = TomlValue.table();
+					planNode(child, null, modelVal instanceof TomlValue.Table mt ? mt : null,
+							childAbs, policy, childAdditions, comments, removals);
+					if (!childAdditions.isEmpty()) {
+						if (child.comment() != null) comments.put(childAbs, child.comment());
+						additions.put(key, childAdditions);
+					}
+				} else if (!(docVal instanceof TomlValue.Table) && modelVal instanceof TomlValue.Table modelSub) {
+					removals.add(childAbs);
+					TomlValue.Table childAdditions = TomlValue.table();
+					planNode(child, null, modelSub, childAbs, policy, childAdditions, comments, removals);
+					if (!childAdditions.isEmpty()) {
+						if (child.comment() != null) comments.put(childAbs, child.comment());
+						additions.put(key, childAdditions);
+					}
+				} else {
+					planChildrenIntoExisting(child, key, docVal, modelVal, childAbs, policy, additions, comments, removals);
 				}
 			}
-			if (val instanceof TomlValue.Table nested) {
-				applyEntrySchemaComments(cst, abs, rel, nested, entrySchema);
-			}
 		}
 	}
 
-	private String commentFor(ConfigPath relative) {
-		String sectionComment = sectionComments.get(relative);
-		if (sectionComment != null) return sectionComment;
-		FieldSpec spec = fields.get(relative);
-		return spec == null ? null : spec.comment();
-	}
-
-	private static TomlValue.Table tableAt(TomlValue.Table root, ConfigPath path) {
-		TomlValue cur = root;
-		for (ConfigPath.Segment seg : path.segments()) {
-			if (!(seg instanceof ConfigPath.Segment.Key k)) {
-				throw new TomlEditException("dynamic table path must contain only keys: " + path, path);
+	private void planChildrenIntoExisting(Node child, String key, TomlValue docVal, TomlValue modelVal, ConfigPath childAbs,
+			ReconcilePolicy policy, TomlValue.Table additions, Comments.Builder comments, List<ConfigPath> removals) {
+		TomlValue.Table modelSub = modelVal instanceof TomlValue.Table mt ? mt : null;
+		if (!(docVal instanceof TomlValue.Table docSub)) {
+			if (hasMaterializableDescendant(child, modelSub)) {
+				throw new TomlEditException("ancestor is not a table: " + childAbs, childAbs);
 			}
-			if (!(cur instanceof TomlValue.Table tbl)) {
-				throw new TomlEditException("dynamic table ancestor is not a table: " + path, path);
-			}
-			TomlValue next = tbl.get(k.name());
-			if (next == null) return null;
-			if (!(next instanceof TomlValue.Table nextTbl)) {
-				throw new TomlEditException("dynamic table path is not a table: " + path, path);
-			}
-			cur = nextTbl;
+			return;
 		}
-		return (TomlValue.Table) cur;
+		TomlValue.Table childAdditions = TomlValue.table();
+		planNode(child, docSub, modelSub, childAbs, policy, childAdditions, comments, removals);
+		if (!childAdditions.isEmpty()) {
+			additions.put(key, childAdditions);
+		}
 	}
 
-	private static void putNested(TomlValue.Table root, ConfigPath path, TomlValue value) {
-		TomlValue.Table cur = root;
-		var segs = path.segments();
-		for (int i = 0; i < segs.size() - 1; i++) {
-			String key = ((ConfigPath.Segment.Key) segs.get(i)).name();
-			TomlValue existing = cur.get(key);
-			if (existing instanceof TomlValue.Table sub) {
-				cur = sub;
+	private static boolean hasMaterializableDescendant(Node node, TomlValue.Table model) {
+		for (Map.Entry<String, Node> entry : node.children().entrySet()) {
+			Node child = entry.getValue();
+			TomlValue modelVal = model == null ? null : model.get(entry.getKey());
+			if (child.dynamic()) {
+				if (modelVal != null) return true;
+			} else if (child.defaultValue() != null) {
+				return true;
+			} else if (child.hasChildren()
+					&& hasMaterializableDescendant(child, modelVal instanceof TomlValue.Table mt ? mt : null)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private void planDynamic(Node node, String key, TomlValue docVal, TomlValue modelVal, ConfigPath abs,
+			ReconcilePolicy policy, TomlValue.Table additions, Comments.Builder comments, List<ConfigPath> removals) {
+		if (!(modelVal instanceof TomlValue.Table modelMap)) {
+			throw new TomlEditException("dynamic table model must be a table: " + abs, abs);
+		}
+		TomlValue.Table docMap;
+		if (docVal == null) {
+			docMap = null;
+		} else if (docVal instanceof TomlValue.Table table) {
+			docMap = table;
+		} else {
+			removals.add(abs);
+			docMap = null;
+		}
+
+		if (policy == ReconcilePolicy.SYNC && docMap != null) {
+			for (String existingKey : docMap.members().keySet()) {
+				if (!modelMap.containsKey(existingKey)) {
+					removals.add(abs.appended(existingKey));
+				}
+			}
+		}
+
+		TomlSchema entrySchema = node.entrySchema();
+		TomlValue.Table mapAdditions = TomlValue.table();
+
+		for (Map.Entry<String, TomlValue> entry : modelMap.members().entrySet()) {
+			String entryKey = entry.getKey();
+			TomlValue entryModelVal = entry.getValue();
+			ConfigPath entryAbs = abs.appended(entryKey);
+			if (!(entryModelVal instanceof TomlValue.Table entryModel)) {
+				throw new TomlEditException("dynamic table entry must be a table: " + entryAbs, entryAbs);
+			}
+			TomlValue docEntryVal = docMap == null ? null : docMap.get(entryKey);
+			TomlValue.Table docEntry;
+			if (docEntryVal == null) {
+				docEntry = null;
+			} else if (docEntryVal instanceof TomlValue.Table table) {
+				docEntry = table;
 			} else {
+				removals.add(entryAbs);
+				docEntry = null;
+			}
+			TomlValue.Table entryAdditions = TomlValue.table();
+
+			planDynamicEntryModelMembers(entrySchema == null ? null : entrySchema.root,
+					docEntry, entryModel, entryAbs, entryAdditions, comments);
+
+			if (entrySchema != null) {
+				TomlValue.Table effectiveDoc = mergeView(docEntry, entryAdditions);
+				TomlValue.Table schemaAdditions = TomlValue.table();
+				entrySchema.planNode(entrySchema.root, effectiveDoc, entryModel, entryAbs, policy,
+						schemaAdditions, comments, removals);
+				mergeInto(entryAdditions, schemaAdditions);
+			}
+
+			if (docEntry == null) {
+				if (entrySchema != null && entrySchema.root.comment() != null) {
+					comments.put(entryAbs, entrySchema.root.comment());
+				}
+				mapAdditions.put(entryKey, entryAdditions);
+			} else if (!entryAdditions.isEmpty()) {
+				mapAdditions.put(entryKey, entryAdditions);
+			}
+		}
+
+		// Entries preserved by INSERT_ONLY still receive declared entry-schema defaults and comments.
+		if (entrySchema != null && policy != ReconcilePolicy.SYNC && docMap != null) {
+			for (Map.Entry<String, TomlValue> existing : docMap.members().entrySet()) {
+				String existingKey = existing.getKey();
+				if (modelMap.containsKey(existingKey) || !(existing.getValue() instanceof TomlValue.Table existingEntry)) {
+					continue;
+				}
+				ConfigPath entryAbs = abs.appended(existingKey);
+				TomlValue.Table entryAdditions = TomlValue.table();
+				entrySchema.planNode(entrySchema.root, existingEntry, existingEntry, entryAbs, policy,
+						entryAdditions, comments, removals);
+				if (!entryAdditions.isEmpty()) {
+					mapAdditions.put(existingKey, entryAdditions);
+				}
+			}
+		}
+
+		if (!mapAdditions.isEmpty()) {
+			if (docMap == null && node.comment() != null) {
+				comments.put(abs, node.comment());
+			}
+			additions.put(key, mapAdditions);
+		}
+	}
+
+	private static void planDynamicEntryModelMembers(Node schemaNode, TomlValue.Table docTable, TomlValue.Table modelTable,
+			ConfigPath abs, TomlValue.Table outAdditions, Comments.Builder comments) {
+		for (Map.Entry<String, TomlValue> entry : modelTable.members().entrySet()) {
+			String key = entry.getKey();
+			TomlValue value = entry.getValue();
+			Node schemaChild = schemaNode == null ? null : schemaNode.children().get(key);
+			if (schemaChild != null && schemaChild.dynamic()) {
+				continue;
+			}
+			ConfigPath childAbs = abs.appended(key);
+			TomlValue docVal = docTable == null ? null : docTable.get(key);
+			if (docVal == null) {
+				if (schemaChild != null && schemaChild.comment() != null) {
+					comments.put(childAbs, schemaChild.comment());
+				}
+				if (value instanceof TomlValue.Table modelSub && schemaChild != null && schemaChild.hasChildren()) {
+					TomlValue.Table childAdditions = TomlValue.table();
+					planDynamicEntryModelMembers(schemaChild, null, modelSub, childAbs, childAdditions, comments);
+					outAdditions.put(key, childAdditions);
+				} else {
+					outAdditions.put(key, TomlTrees.deepCopy(value));
+				}
+			} else if (docVal instanceof TomlValue.Table docSub && value instanceof TomlValue.Table modelSub) {
+				TomlValue.Table childAdditions = TomlValue.table();
+				planDynamicEntryModelMembers(schemaChild, docSub, modelSub, childAbs, childAdditions, comments);
+				if (!childAdditions.isEmpty()) {
+					outAdditions.put(key, childAdditions);
+				}
+			}
+		}
+	}
+
+	private static TomlValue.Table mergeView(TomlValue.Table existing, TomlValue.Table additions) {
+		if (existing == null) return additions;
+		if (additions.isEmpty()) return existing;
+		TomlValue.Table view = (TomlValue.Table) TomlTrees.deepCopy(existing);
+		mergeInto(view, additions);
+		return view;
+	}
+
+	private static void mergeInto(TomlValue.Table target, TomlValue.Table source) {
+		for (Map.Entry<String, TomlValue> entry : source.members().entrySet()) {
+			String key = entry.getKey();
+			TomlValue srcVal = entry.getValue();
+			TomlValue dstVal = target.get(key);
+			if (dstVal == null) {
+				target.put(key, srcVal);
+			} else if (dstVal instanceof TomlValue.Table dstTbl && srcVal instanceof TomlValue.Table srcTbl) {
+				mergeInto(dstTbl, srcTbl);
+			}
+		}
+	}
+
+	// ------------------------------------------------------------------ canonical comments & defaults
+
+	private Comments commentsFor(TomlValue.Table model) {
+		Comments.Builder builder = Comments.builder();
+		if (banner != null) builder.banner(banner);
+		addCommentsTo(builder, ConfigPath.root());
+		addDynamicComments(root, model, ConfigPath.root(), builder);
+		return builder.build();
+	}
+
+	private static void addDynamicComments(Node node, TomlValue.Table model, ConfigPath path, Comments.Builder builder) {
+		for (Map.Entry<String, Node> entry : node.children().entrySet()) {
+			Node child = entry.getValue();
+			TomlValue modelValue = model.get(entry.getKey());
+			ConfigPath childPath = path.appended(entry.getKey());
+			if (child.dynamic()) {
+				if (child.entrySchema() == null || !(modelValue instanceof TomlValue.Table map)) continue;
+				for (Map.Entry<String, TomlValue> mapEntry : map.members().entrySet()) {
+					if (!(mapEntry.getValue() instanceof TomlValue.Table entryTable)) continue;
+					ConfigPath entryPath = childPath.appended(mapEntry.getKey());
+					child.entrySchema().addCommentsTo(builder, entryPath);
+					addDynamicComments(child.entrySchema().root, entryTable, entryPath, builder);
+				}
+			} else if (child.hasChildren() && modelValue instanceof TomlValue.Table table) {
+				addDynamicComments(child, table, childPath, builder);
+			}
+		}
+	}
+
+	private static void addDeclaredComments(Node node, Comments.Builder builder, ConfigPath path) {
+		String comment = node.comment();
+		if (comment != null && !path.isRoot()) builder.put(path, comment);
+		for (Map.Entry<String, Node> entry : node.children().entrySet()) {
+			addDeclaredComments(entry.getValue(), builder, path.appended(entry.getKey()));
+		}
+	}
+
+	private static void addDefaults(Node node, TomlValue.Table target) {
+		for (Map.Entry<String, Node> entry : node.children().entrySet()) {
+			Node child = entry.getValue();
+			TomlValue value;
+			if (child.defaultValue() != null) {
+				value = TomlTrees.deepCopy(child.defaultValue());
+				if (child.hasChildren() && value instanceof TomlValue.Table table) {
+					addDefaults(child, table);
+				}
+			} else if (child.hasChildren()) {
 				TomlValue.Table sub = TomlValue.table();
-				cur.put(key, sub);
-				cur = sub;
+				addDefaults(child, sub);
+				if (sub.isEmpty()) continue;
+				value = sub;
+			} else {
+				continue;
 			}
+			target.put(entry.getKey(), value);
 		}
-		cur.put(((ConfigPath.Segment.Key) segs.get(segs.size() - 1)).name(), value);
 	}
 
-	private static TomlValue deepCopy(TomlValue value) {
-		if (value instanceof TomlValue.Table t) {
-			TomlValue.Table copy = TomlValue.table();
-			for (var e : t.members().entrySet()) {
-				copy.put(e.getKey(), deepCopy(e.getValue()));
-			}
-			return copy;
-		}
-		if (value instanceof TomlValue.Array a) {
-			TomlValue.Array copy = TomlValue.array();
-			for (TomlValue elem : a.elements()) {
-				copy.add(deepCopy(elem));
-			}
-			return copy;
-		}
-		return value;
+	private int maxDepth() {
+		return maxDepth(root);
 	}
 
-	private static void requireKeyOnlyPath(ConfigPath path) {
+	private static int maxDepth(Node node) {
+		int max = 0;
+		for (Node child : node.children().values()) {
+			int childDepth = 1 + (child.dynamic() && child.entrySchema() != null
+					? 1 + child.entrySchema().maxDepth()
+					: maxDepth(child));
+			if (childDepth > max) max = childDepth;
+		}
+		return max;
+	}
+
+	private static void requireKeyOnlyPath(ConfigPath path, boolean allowRoot) {
 		Objects.requireNonNull(path, "path");
-		if (path.isRoot()) throw new IllegalArgumentException("schema path must not be root");
-		for (ConfigPath.Segment seg : path.segments()) {
-			if (!(seg instanceof ConfigPath.Segment.Key)) {
+		if (path.isRoot()) {
+			if (allowRoot) return;
+			throw new IllegalArgumentException("schema path must not be root");
+		}
+		if (path.size() > TomlParser.MAX_DEPTH) {
+			throw new IllegalArgumentException("TOML key nesting exceeds " + TomlParser.MAX_DEPTH);
+		}
+		for (ConfigPath.Segment segment : path.segments()) {
+			if (!(segment instanceof ConfigPath.Segment.Key)) {
 				throw new IllegalArgumentException("schema path must contain only key segments: " + path);
 			}
 		}
 	}
 
-	private record FieldSpec(ConfigPath path, TomlValue defaultValue, String comment) {}
-
-	private record DynamicTableSpec(ConfigPath path, TomlSchema entrySchema) {}
+	private record Node(
+			TomlValue defaultValue,
+			String comment,
+			boolean dynamic,
+			TomlSchema entrySchema,
+			Map<String, Node> children) {
+		private boolean hasChildren() {
+			return !children.isEmpty();
+		}
+	}
 
 	/** Fluent builder for {@link TomlSchema}. */
 	public static final class Builder {
 		private String banner;
-		private final LinkedHashMap<ConfigPath, FieldSpec> fields = new LinkedHashMap<>();
-		private final LinkedHashMap<ConfigPath, String> sectionComments = new LinkedHashMap<>();
-		private final LinkedHashMap<ConfigPath, DynamicTableSpec> dynamicTables = new LinkedHashMap<>();
+		private final BuilderNode root = new BuilderNode();
 
 		/** Creates an empty schema builder. */
 		public Builder() {}
@@ -348,7 +590,9 @@ public final class TomlSchema {
 		}
 
 		/**
-		 * Declares a field with a default value and an optional attached comment.
+		 * Declares a field with a default value and an optional attached comment. Each path may be
+		 * declared once. A table default may be refined by more specific field declarations below
+		 * the same path; a non-table default may not have nested fields.
 		 *
 		 * @param path key-only path to the field
 		 * @param defaultValue default TOML value
@@ -356,31 +600,49 @@ public final class TomlSchema {
 		 * @return this builder
 		 */
 		public Builder field(ConfigPath path, TomlValue defaultValue, String comment) {
-			requireKeyOnlyPath(path);
+			requireKeyOnlyPath(path, false);
 			Objects.requireNonNull(defaultValue, "defaultValue");
-			fields.put(path, new FieldSpec(path, deepCopy(defaultValue), comment));
+			TomlTrees.validateForBuilder(defaultValue, path.size());
+			requireNoDynamicAncestor(path, true);
+			BuilderNode existing = findNode(path);
+			if (existing != null) {
+				if (existing.defaultValue != null) throw new IllegalArgumentException("field already declared: " + path);
+				if (existing.hasChildren() && !(defaultValue instanceof TomlValue.Table)) {
+					throw new IllegalArgumentException("field with non-table default cannot have nested fields: " + path);
+				}
+			}
+			BuilderNode node = existing != null ? existing : nodeAt(path);
+			node.defaultValue = TomlTrees.deepCopy(defaultValue);
+			if (comment != null) node.comment = comment;
 			return this;
 		}
 
 		/**
-		 * Declares a comment for a section header or table path without attaching a default value.
+		 * Declares a comment for a section header or field path without attaching a default value.
+		 * A root-path comment documents the header of a sub-schema when it is attached as a dynamic
+		 * entry or materialized at a non-root prefix; top-level document comments belong in
+		 * {@link #banner(String)}. Repeated declarations for the same path replace the earlier
+		 * comment.
 		 *
-		 * @param path key-only path to the table/section
+		 * @param path key-only path to the table/section/field, or {@link ConfigPath#root()} for a
+		 *             sub-schema root comment
 		 * @param comment comment text
 		 * @return this builder
 		 */
 		public Builder comment(ConfigPath path, String comment) {
-			requireKeyOnlyPath(path);
+			requireKeyOnlyPath(path, true);
 			Objects.requireNonNull(comment, "comment");
-			sectionComments.put(path, comment);
+			requireNoDynamicAncestor(path, false);
+			nodeAt(path).comment = comment;
 			return this;
 		}
 
 		/**
-		 * Declares a dynamic map-of-tables section (for example {@code [groups.<id>]}). On
-		 * {@link TomlSchema#apply(Document, TomlValue.Table, ReconcilePolicy)}, entries present in the
-		 * model are inserted or updated in place without filling omitted optional fields, and under
-		 * {@link ReconcilePolicy#SYNC} entries absent from the model are removed.
+		 * Declares a dynamic map-of-tables section (for example {@code [groups.<id>]}) without an
+		 * entry schema. On {@link TomlSchema#apply(Document, TomlValue.Table, ReconcilePolicy)}
+		 * entries present in the model are inserted, missing members of existing entries are added,
+		 * and under {@link ReconcilePolicy#SYNC} entries absent from the model are removed. A model
+		 * that does not contain this path leaves the document section untouched.
 		 *
 		 * @param path key-only path to the parent map table
 		 * @return this builder
@@ -390,17 +652,32 @@ public final class TomlSchema {
 		}
 
 		/**
-		 * Declares a dynamic map-of-tables section with an optional per-entry comment schema used on
-		 * {@link TomlSchema#canonical(TomlValue.Table)} and when inserting new keys/entries on
-		 * {@link TomlSchema#apply(Document, TomlValue.Table, ReconcilePolicy)}.
+		 * Declares a dynamic map-of-tables section with an optional per-entry schema. The entry
+		 * schema supplies defaults and comments for every entry in the model; an entry's section
+		 * header uses the entry schema's root comment. Under {@link ReconcilePolicy#INSERT_ONLY},
+		 * entries absent from the model are preserved and still receive entry-schema defaults.
+		 *
+		 * <p>A path may be registered only once, and may not overlap declared fields.
 		 *
 		 * @param path key-only path to the parent map table
-		 * @param entrySchema optional entry schema for comments, or {@code null}
+		 * @param entrySchema optional entry schema for defaults and comments, or {@code null}
 		 * @return this builder
 		 */
 		public Builder dynamicTable(ConfigPath path, TomlSchema entrySchema) {
-			requireKeyOnlyPath(path);
-			dynamicTables.put(path, new DynamicTableSpec(path, entrySchema));
+			requireKeyOnlyPath(path, false);
+			if (entrySchema != null && path.size() + 1 + entrySchema.maxDepth() > TomlParser.MAX_DEPTH) {
+				throw new IllegalArgumentException("TOML key nesting exceeds " + TomlParser.MAX_DEPTH);
+			}
+			requireNoDynamicAncestor(path, false);
+			BuilderNode existing = findNode(path);
+			if (existing != null) {
+				if (existing.dynamic) throw new IllegalArgumentException("dynamic table already declared: " + path);
+				if (existing.defaultValue != null) throw new IllegalArgumentException("dynamic table conflicts with a field default: " + path);
+				if (existing.hasChildren()) throw new IllegalArgumentException("dynamic table conflicts with nested field declarations: " + path);
+			}
+			BuilderNode node = existing != null ? existing : nodeAt(path);
+			node.dynamic = true;
+			node.entrySchema = entrySchema;
 			return this;
 		}
 
@@ -410,7 +687,62 @@ public final class TomlSchema {
 		 * @return built {@link TomlSchema}
 		 */
 		public TomlSchema build() {
-			return new TomlSchema(banner, new LinkedHashMap<>(fields), new LinkedHashMap<>(sectionComments), List.copyOf(dynamicTables.values()));
+			return new TomlSchema(banner, root.freeze());
+		}
+
+		private BuilderNode findNode(ConfigPath path) {
+			BuilderNode current = root;
+			for (ConfigPath.Segment segment : path.segments()) {
+				current = current.children.get(((ConfigPath.Segment.Key) segment).name());
+				if (current == null) return null;
+			}
+			return current;
+		}
+
+		private BuilderNode nodeAt(ConfigPath path) {
+			BuilderNode current = root;
+			for (ConfigPath.Segment segment : path.segments()) {
+				current = current.children.computeIfAbsent(((ConfigPath.Segment.Key) segment).name(), unused -> new BuilderNode());
+			}
+			return current;
+		}
+
+		private void requireNoDynamicAncestor(ConfigPath path, boolean includeTarget) {
+			BuilderNode current = root;
+			List<ConfigPath.Segment> segments = path.segments();
+			for (int i = 0; i < segments.size(); i++) {
+				BuilderNode next = current.children.get(((ConfigPath.Segment.Key) segments.get(i)).name());
+				if (next == null) return;
+				boolean last = i == segments.size() - 1;
+				if (next.dynamic && (includeTarget || !last)) {
+					throw new IllegalArgumentException("schema path must not enter a dynamic table: " + path);
+				}
+				if (!last && next.defaultValue != null && !(next.defaultValue instanceof TomlValue.Table)) {
+					throw new IllegalArgumentException("schema path passes through a non-table default: " + path);
+				}
+				current = next;
+			}
+		}
+
+		private static final class BuilderNode {
+			private final LinkedHashMap<String, BuilderNode> children = new LinkedHashMap<>();
+			private TomlValue defaultValue;
+			private String comment;
+			private boolean dynamic;
+			private TomlSchema entrySchema;
+
+			private boolean hasChildren() {
+				return !children.isEmpty();
+			}
+
+			private Node freeze() {
+				LinkedHashMap<String, Node> frozenChildren = new LinkedHashMap<>(children.size());
+				for (Map.Entry<String, BuilderNode> entry : children.entrySet()) {
+					frozenChildren.put(entry.getKey(), entry.getValue().freeze());
+				}
+				TomlValue frozenDefault = defaultValue == null ? null : TomlTrees.deepCopy(defaultValue);
+				return new Node(frozenDefault, comment, dynamic, entrySchema, Collections.unmodifiableMap(frozenChildren));
+			}
 		}
 	}
 }
