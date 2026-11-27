@@ -20,7 +20,7 @@ repositories {
 }
 
 dependencies {
-    implementation("pl.skidam:toml-edit:0.2.0")
+    implementation("pl.skidam:toml-edit:0.3.0")
 }
 ```
 
@@ -83,13 +83,14 @@ byte[] updated = doc.text();
 
 ## Public API
 
-- `TomlEdit.parse(byte[])` — returns `ParseResult` (`Document` or positioned `ParseError`).
-- `TomlEdit.canonical(TomlValue.Table)` / `TomlEdit.canonical(TomlValue.Table, Comments)` — generates fresh canonical TOML with optional banner and per-path comments at any nesting depth.
-- `TomlValue` — sealed value tree with factory methods (`table`, `array`, `str`, `integer`, `floating`, `bool`, `offsetDateTime`, `localDateTime`, `localDate`, `localTime`).
-- `TableReader` — strict, reflection-free typed reader (`string`, `bool`, `intVal`, `longVal`, `doubleVal`, `enumVal`, temporals, `stringList`, `stringSet`, `longList`, `table`, `tableList`, `tableMap`, `tableMapOrEmpty`) with path-aware `TomlValidationException` errors and recursive `unknownKeys()` tracking.
-- `TomlSchema` — declarative defaults and comments for fresh canonical generation (`canonical()`) and lossless convergence (`ensureDefaults(...)`, `apply(...)`), including `dynamicTable(...)` support for dynamic map-of-tables sections.
+- `TomlEdit.parse(byte[])` / `TomlEdit.parse(String)` — returns `ParseResult` (`Document` or positioned `ParseError`).
+- `TomlException` — path-aware base for `TomlEditException` (invalid edits, cycles/depth overflow, or serialization failures) and `TomlValidationException` (typed-reading failures).
+- `TomlEdit.canonical(TomlValue.Table[, Comments])` / `TomlEdit.canonicalString(TomlValue.Table[, Comments])` — generates fresh canonical TOML with optional banner and per-path comments at any nesting depth.
+- `TomlValue` — sealed value tree with factory methods (`table`, `array`, `str`, `integer`, `floating`, `bool`, `offsetDateTime`, `localDateTime`, `localDate`, `localTime`), deep `copy()`, `Table.get(ConfigPath)` / `remove(String)`, and `Array.set` / `remove`.
+- `TableReader` — strict, reflection-free typed reader (`string`, `bool`, `intVal`, `longVal`, `doubleVal`, `enumVal`, temporals, `stringList`, `stringSet`, `intList`, `longList`, `enumList`, `table`, `requireTable`, `tableList`, `requireTableList`, `tableMap`, `requireTableMap`, `*OrEmpty`) with path-aware `TomlValidationException` errors and recursive `unknownKeys()` tracking.
+- `TomlSchema` — declarative defaults and comments for fresh canonical generation (`canonical()`, `canonicalString()`) and lossless convergence (`ensureDefaults(...)`, `apply(...)`), including `dynamicTable(path[, entrySchema])` for model-defined map-of-tables sections. Entry schemas provide per-entry defaults and comments; a root comment on a sub-schema documents its section header when attached as a dynamic entry or materialized at a non-root prefix. A dynamic section is managed only when the model contains its path, so `SYNC` never wipes a section the model does not mention. This is a defaults/layout schema, not a validator: use `TableReader` for typed reads, required keys, and unknown-key reporting. Banners apply only to canonical output; declared field and section comments attach whenever a value or section is newly materialized, and existing comments are never replaced or retrofitted.
 - `Document` — atomic mutations (rolling back cleanly on `TomlEditException`), supporting regular arrays and `[[array-of-tables]]`:
-  - `text()`, `tree()`
+  - `Document.empty()`, `text()`, `textString()`, `tree()`, `reader()`, `has(ConfigPath)`, `atomic(Consumer<Document>)`
   - `set(ConfigPath, TomlValue)`
   - `arrayInsert(ConfigPath, int, TomlValue)`, `arrayRemove(ConfigPath, int)`
   - `attachedComment(ConfigPath)`, `setComment(ConfigPath, String)` (`null` removes)
@@ -102,7 +103,7 @@ byte[] updated = doc.text();
 ```sh
 ./gradlew check javadoc        # toml-test v1.1.0, property tests, README checks, 5k fuzz smoke, strict Javadoc
 ./gradlew fuzz -Piters=50000   # extended mutation + edit-sequence fuzz
-./gradlew publishToMavenLocal  # install pl.skidam:toml-edit:0.2.0 locally
+./gradlew publishToMavenLocal  # install pl.skidam:toml-edit:0.3.0 locally
 ```
 
 ## License
