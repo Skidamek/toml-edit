@@ -41,14 +41,38 @@ final class CanonicalWriter {
 		return encodeUtf8Strict(writer.out.toString());
 	}
 
+	static String writeString(TomlValue.Table root, Comments comments) {
+		Objects.requireNonNull(root, "root");
+		Objects.requireNonNull(comments, "comments");
+		CanonicalWriter writer = new CanonicalWriter(comments);
+		writer.writeDocument(root);
+		String rendered = writer.out.toString();
+		validateUtf16Surrogates(rendered);
+		return rendered;
+	}
+
 	/** Formats a single value in inline TOML 1.0.0 form with strict UTF-8 / cycle / depth validation. */
 	static String formatInline(TomlValue value) {
 		Objects.requireNonNull(value, "value");
 		CanonicalWriter writer = new CanonicalWriter(Comments.NONE);
 		writer.writeInlineValue(value);
 		String rendered = writer.out.toString();
-		encodeUtf8Strict(rendered);
+		validateUtf16Surrogates(rendered);
 		return rendered;
+	}
+
+	static void validateUtf16Surrogates(String text) {
+		for (int i = 0; i < text.length(); i++) {
+			char c = text.charAt(i);
+			if (Character.isHighSurrogate(c)) {
+				if (i + 1 >= text.length() || !Character.isLowSurrogate(text.charAt(i + 1))) {
+					throw new TomlEditException("cannot encode unpaired UTF-16 surrogate to UTF-8");
+				}
+				i++;
+			} else if (Character.isLowSurrogate(c)) {
+				throw new TomlEditException("cannot encode unpaired UTF-16 surrogate to UTF-8");
+			}
+		}
 	}
 
 	static byte[] encodeUtf8Strict(String text) {

@@ -173,7 +173,8 @@ class DocumentEditTest {
 		byte[] before = doc.text();
 
 		assertThrows(TomlEditException.class, () -> doc.set(ConfigPath.of("missing"), TomlValue.integer(2)));
-		assertThrows(TomlEditException.class, () -> doc.set(null, TomlValue.integer(2)));
+		assertThrows(NullPointerException.class, () -> doc.set(null, TomlValue.integer(2)));
+		assertEquals(Optional.empty(), doc.attachedComment(ConfigPath.of("missing")));
 		assertThrows(TomlEditException.class, () -> doc.arrayInsert(ConfigPath.of("sec", "b"), 5, TomlValue.integer(30)));
 		assertThrows(TomlEditException.class, () -> doc.arrayRemove(ConfigPath.of("sec", "b"), 5));
 		assertThrows(TomlEditException.class, () -> doc.ensure(ConfigPath.of("a", "nested", "x"), TomlValue.integer(1), null));
@@ -443,6 +444,18 @@ class DocumentEditTest {
 		TomlValue.Array arr256 = TomlValue.array(arr255);
 		assertThrows(TomlEditException.class, () -> listDoc.set(ConfigPath.of("list"), arr256));
 		assertArrayEquals(listBefore, listDoc.text());
+
+		// Cyclic tables and arrays fail fast with TomlEditException before mutating document
+		TomlValue.Table cyclicTable = TomlValue.table();
+		cyclicTable.put("loop", cyclicTable);
+		Document secDoc = TomlEdit.parse("[sec]\nx = 1\n".getBytes(StandardCharsets.UTF_8)).document();
+		byte[] secBefore = secDoc.text();
+		assertThrows(TomlEditException.class, () -> secDoc.insertMember(ConfigPath.root(), "bad", cyclicTable, null));
+		assertThrows(TomlEditException.class, () -> secDoc.ensure(ConfigPath.of("bad"), cyclicTable, null));
+		assertThrows(TomlEditException.class, () -> secDoc.set(ConfigPath.of("sec"), cyclicTable));
+		assertThrows(TomlEditException.class, () -> secDoc.reconcile(cyclicTable, ReconcilePolicy.SYNC));
+		assertArrayEquals(secBefore, secDoc.text());
+		assertFidelity(secDoc);
 	}
 
 	@Test
@@ -484,5 +497,107 @@ class DocumentEditTest {
 		TomlValue.Table arr0 = (TomlValue.Table) doc2.tree().getArray("arr").orElseThrow().get(0);
 		assertEquals(Optional.of(1L), arr0.getTable("sub").orElseThrow().getTable("rn_0").orElseThrow().getLong("key"));
 		assertEquals(Optional.of(2L), arr0.getTable("sub").orElseThrow().getTable("deep").orElseThrow().getLong("y"));
+	}
+
+	@Test
+	void ensureMaterializesMissingAncestorsWithoutEmptyIntermediateSections() {
+		Document scalar = TomlEdit.parse(new byte[0]).document();
+		scalar.ensure(ConfigPath.of("groups", "a", "selection"), TomlValue.integer(1), "note");
+		assertEquals("[groups.a]\n# note\nselection = 1\n", new String(scalar.text(), StandardCharsets.UTF_8));
+		assertEquals(Optional.of(1L), scalar.tree()
+				.getTable("groups").orElseThrow()
+				.getTable("a").orElseThrow()
+				.getLong("selection"));
+
+		Document table = TomlEdit.parse(new byte[0]).document();
+		table.ensure(ConfigPath.of("groups", "a"), TomlValue.table().put("selection", TomlValue.str("X")), "group header");
+		assertEquals("# group header\n[groups.a]\nselection = \"X\"\n", new String(table.text(), StandardCharsets.UTF_8));
+
+		Document nested = TomlEdit.parse(new byte[0]).document();
+		nested.ensure(ConfigPath.of("groups", "a"),
+				TomlValue.table().put("sub", TomlValue.table().put("x", TomlValue.integer(1))), "group header");
+		assertEquals("# group header\n[groups.a]\n\n[groups.a.sub]\nx = 1\n", new String(nested.text(), StandardCharsets.UTF_8));
+
+		// A non-table ancestor still fails atomically.
+		Document conflict = TomlEdit.parse("a = 1\n".getBytes(StandardCharsets.UTF_8)).document();
+		byte[] before = conflict.text();
+		assertThrows(TomlEditException.class, () -> conflict.ensure(ConfigPath.of("a", "b"), TomlValue.integer(2), null));
+		assertArrayEquals(before, conflict.text());
+	}
+
+	@Test
+	void stringParseEmptyDocumentHasReaderAndAtomicTransactionsWorkCleanly() {
+		// TomlEdit.parse(String) succeeds on valid TOML and reports exact position on unpaired surrogates
+		Document parsed = TomlEdit.parse("a = 1\n[sec]\nb = 2\n").document();
+		assertTrue(parsed.has(ConfigPath.of("a")));
+		assertTrue(parsed.has(ConfigPath.of("sec", "b")));
+		assertFalse(parsed.has(ConfigPath.of("sec", "missing")));
+		assertEquals(1, parsed.reader().requireInt("a"));
+
+		ParseResult badSurrogate = TomlEdit.parse("a = 1\nb = \"\uD800\"\n");
+		assertFalse(badSurrogate.isOk());
+		assertEquals(ErrorKind.INVALID_UTF8, badSurrogate.error().kind());
+		assertEquals(2, badSurrogate.error().line());
+		assertEquals(6, badSurrogate.error().column());
+
+		// Document.empty()
+		Document empty = Document.empty();
+		assertEquals(0, empty.text().length);
+		assertTrue(empty.tree().isEmpty());
+
+		// Multi-step atomic transaction commits all steps together and exposes intermediate text()
+		Document tx = TomlEdit.parse("old = 1\nkeep = 2\n").document();
+		tx.atomic(d -> {
+			d.rename(ConfigPath.of("old"), ConfigPath.of("renamed"));
+			assertTrue(new String(d.text(), StandardCharsets.UTF_8).contains("renamed = 1"));
+			d.ensure(ConfigPath.of("added"), TomlValue.bool(true), "new option");
+		});
+		assertFidelity(tx);
+		assertEquals(Optional.of(1L), tx.tree().getLong("renamed"));
+		assertEquals(Optional.of(true), tx.tree().getBoolean("added"));
+
+		// Atomic transaction rolls back ALL earlier steps when a later step fails
+		byte[] beforeFail = tx.text();
+		assertThrows(TomlEditException.class, () -> tx.atomic(d -> {
+			d.set(ConfigPath.of("keep"), TomlValue.integer(999));
+			d.ensure(ConfigPath.of("extra"), TomlValue.integer(5), null);
+			d.set(ConfigPath.of("does-not-exist"), TomlValue.integer(0));
+		}));
+		assertArrayEquals(beforeFail, tx.text());
+		assertFidelity(tx);
+
+		// Indexed paths count only key segments toward MAX_DEPTH (exact 255 keys under [[a]] is valid)
+		Document aot = TomlEdit.parse("[[a]]\nk = 1\n").document();
+		TomlValue.Table depth253 = TomlValue.table();
+		TomlValue.Table cur = depth253;
+		for (int i = 0; i < TomlParser.MAX_DEPTH - 2; i++) {
+			TomlValue.Table next = TomlValue.table();
+			cur.put("n", next);
+			cur = next;
+		}
+		aot.insertMember(ConfigPath.of("a", 0), "sub", depth253, null);
+		assertFidelity(aot);
+	}
+
+	@Test
+	void lcsTrimsCommonPrefixAndSuffixOnLargeArraysAndPreservesComments() {
+		StringBuilder sb = new StringBuilder("items = [\n");
+		TomlValue.Array modelArr = TomlValue.array();
+		for (int i = 0; i < 1500; i++) {
+			if (i == 10) sb.append("  # keep early\n");
+			if (i == 1490) sb.append("  # keep late\n");
+			sb.append("  \"v").append(i).append("\",\n");
+			if (i == 750) modelArr.add(TomlValue.str("inserted-mid"));
+			modelArr.add(TomlValue.str("v" + i));
+		}
+		sb.append("]\n");
+		Document doc = TomlEdit.parse(sb.toString()).document();
+		doc.reconcile(TomlValue.table().put("items", modelArr), ReconcilePolicy.SYNC);
+		assertFidelity(doc);
+		String out = new String(doc.text(), StandardCharsets.UTF_8);
+		assertTrue(out.contains("# keep early\n  \"v10\",\n"));
+		assertTrue(out.contains("# keep late\n  \"v1490\",\n"));
+		assertTrue(out.contains("  \"inserted-mid\",\n"));
+		assertEquals(1501, doc.tree().getArray("items").orElseThrow().size());
 	}
 }

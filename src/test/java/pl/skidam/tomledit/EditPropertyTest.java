@@ -70,7 +70,7 @@ class EditPropertyTest {
 			case 1 -> { // arrayInsert (including [[array-of-tables]])
 				if (arrayPaths.isEmpty()) return;
 				ConfigPath arrPath = arrayPaths.get(rng.nextInt(arrayPaths.size()));
-				TomlValue.Array arr = (TomlValue.Array) CstNavigator.valueAt(tree, arrPath);
+				TomlValue.Array arr = (TomlValue.Array) tree.get(arrPath);
 				if (arr == null) return;
 				int idx = rng.nextInt(arr.size() + 1);
 				TomlValue elem = isArrayOfTables(arr) && rng.nextBoolean()
@@ -81,7 +81,7 @@ class EditPropertyTest {
 			case 2 -> { // arrayRemove (including [[array-of-tables]])
 				if (arrayPaths.isEmpty()) return;
 				ConfigPath arrPath = arrayPaths.get(rng.nextInt(arrayPaths.size()));
-				TomlValue.Array arr = (TomlValue.Array) CstNavigator.valueAt(tree, arrPath);
+				TomlValue.Array arr = (TomlValue.Array) tree.get(arrPath);
 				if (arr == null || arr.isEmpty()) return;
 				int idx = rng.nextInt(arr.size());
 				doc.arrayRemove(arrPath, idx);

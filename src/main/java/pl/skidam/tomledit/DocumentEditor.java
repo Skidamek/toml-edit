@@ -5,15 +5,18 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * High-level document operations: {@code reconcile}, {@code ensure}, {@code rename}, and
- * {@code remove}, composed over {@link CstNavigator}, {@link CstEntryEditor},
+ * High-level document operations: {@code reconcile}, additive {@code materialize}, {@code ensure},
+ * {@code rename}, and {@code remove}, composed over {@link CstNavigator}, {@link CstEntryEditor},
  * {@link CstSectionEditor}, {@link CstInlineTableEditor}, and {@link CstArrayEditor}.
  */
 final class DocumentEditor {
 	private DocumentEditor() {}
 
 	static void reconcile(Cst.Doc doc, TomlValue.Table model, ReconcilePolicy policy) {
-		TomlValue.Table current = Cst.toTable(doc);
+		reconcile(doc, Cst.toTable(doc), model, policy);
+	}
+
+	static void reconcile(Cst.Doc doc, TomlValue.Table current, TomlValue.Table model, ReconcilePolicy policy) {
 		reconcileTable(doc, ConfigPath.root(), current, model, policy);
 	}
 
@@ -55,8 +58,90 @@ final class DocumentEditor {
 	static void ensure(Cst.Doc doc, ConfigPath path, TomlValue defaultValue, String comment) {
 		String key = requireMemberPath(path);
 		if (CstNavigator.resolve(doc, path) != null) return;
-		ensureAncestors(doc, path.parent());
-		CstEntryEditor.insertMember(doc, path.parent(), key, defaultValue, comment, null);
+		Comments comments = comment == null ? Comments.NONE : Comments.of(null, Map.of(path, comment));
+		materialize(doc, path.parent(), TomlValue.table().put(key, defaultValue), comments);
+	}
+
+	/**
+	 * Additively materializes {@code additions} under {@code absPrefix}, attaching any comments from
+	 * {@code comments} onto newly created entries and section headers. Existing entries and sections
+	 * are never overwritten or given retrofitted comments; missing ancestors are materialized as one
+	 * section tree without empty intermediate headers unless documented by {@code comments}.
+	 */
+	static void materialize(Cst.Doc doc, ConfigPath absPrefix, TomlValue.Table additions, Comments comments) {
+		if (additions.isEmpty()) return;
+		CstNavigator.Target target = CstNavigator.resolve(doc, absPrefix);
+		if (target == null) {
+			insertAtMissingPrefix(doc, absPrefix, additions, comments);
+			return;
+		}
+		if (!target.isTableLike()) {
+			throw new TomlEditException("ancestor is not a table: " + absPrefix, absPrefix);
+		}
+		materializeIntoExisting(doc, absPrefix, additions, comments);
+	}
+
+	private static void materializeIntoExisting(Cst.Doc doc, ConfigPath absPrefix, TomlValue.Table additions, Comments comments) {
+		for (Map.Entry<String, TomlValue> entry : additions.members().entrySet()) {
+			String key = entry.getKey();
+			TomlValue value = entry.getValue();
+			ConfigPath abs = absPrefix.appended(key);
+			CstNavigator.Target existing = CstNavigator.resolve(doc, abs);
+			if (existing == null) {
+				CstEntryEditor.insertMember(doc, absPrefix, key, value, comments);
+			} else if (value instanceof TomlValue.Table table) {
+				if (!existing.isTableLike()) {
+					throw new TomlEditException("ancestor is not a table: " + abs, abs);
+				}
+				materializeIntoExisting(doc, abs, table, comments);
+			}
+		}
+	}
+
+	private static void insertAtMissingPrefix(Cst.Doc doc, ConfigPath absPrefix, TomlValue.Table additions, Comments comments) {
+		List<ConfigPath.Segment> segs = absPrefix.segments();
+		int lastIndex = -1;
+		for (int i = 0; i < segs.size(); i++) {
+			if (segs.get(i) instanceof ConfigPath.Segment.Index) lastIndex = i;
+		}
+		int startDepth = 0;
+		if (lastIndex >= 0) {
+			ConfigPath indexedPrefix = prefix(absPrefix, lastIndex + 1);
+			ensureAncestors(doc, indexedPrefix);
+			startDepth = lastIndex + 1;
+		}
+		int existing = existingKeyPrefixDepth(doc, absPrefix, startDepth);
+		if (existing == segs.size()) {
+			materializeIntoExisting(doc, absPrefix, additions, comments);
+			return;
+		}
+		String baseKey = ((ConfigPath.Segment.Key) segs.get(existing)).name();
+		TomlValue.Table wrapped = additions;
+		for (int i = segs.size() - 1; i > existing; i--) {
+			String nestedKey = ((ConfigPath.Segment.Key) segs.get(i)).name();
+			wrapped = TomlValue.table().put(nestedKey, wrapped);
+		}
+		CstEntryEditor.insertMember(doc, prefix(absPrefix, existing), baseKey, wrapped, comments);
+	}
+
+	private static int existingKeyPrefixDepth(Cst.Doc doc, ConfigPath path, int startDepth) {
+		List<ConfigPath.Segment> segs = path.segments();
+		ConfigPath current = prefix(path, startDepth);
+		int depth = startDepth;
+		for (int i = startDepth; i < segs.size(); i++) {
+			current = current.appended(((ConfigPath.Segment.Key) segs.get(i)).name());
+			CstNavigator.Target target = CstNavigator.resolve(doc, current);
+			if (target == null) break;
+			if (!target.isTableLike()) {
+				throw new TomlEditException("ancestor is not a table: " + current, current);
+			}
+			depth = i + 1;
+		}
+		return depth;
+	}
+
+	private static ConfigPath prefix(ConfigPath path, int size) {
+		return size == 0 ? ConfigPath.root() : new ConfigPath(path.segments().subList(0, size));
 	}
 
 	static void rename(Cst.Doc doc, ConfigPath from, ConfigPath to) {
@@ -107,7 +192,7 @@ final class DocumentEditor {
 		}
 
 		// Case 5: Cross-parent Entry move -> carry Cst.Val verbatim when destination is not inline
-		TomlValue carried = CstNavigator.valueAt(Cst.toTable(doc), from);
+		TomlValue carried = Cst.toTable(doc).get(from);
 		Optional<String> carriedComment = CstEntryEditor.attachedComment(doc, from);
 		String trailingNote = (fromTarget instanceof CstNavigator.EntryTarget et)
 				? CstEntryEditor.extractTrailingNote(et.entry()) : null;
@@ -116,7 +201,8 @@ final class DocumentEditor {
 
 		CstEntryEditor.removeMember(doc, from);
 		ensureAncestors(doc, to.parent());
-		CstEntryEditor.insertMemberValue(doc, to.parent(), toKey, carried, preservedVal, carriedComment.orElse(null), trailingNote);
+		Comments comments = carriedComment.map(c -> Comments.of(null, Map.of(to, c))).orElse(Comments.NONE);
+		CstEntryEditor.insertMemberValue(doc, to.parent(), toKey, carried, preservedVal, comments, trailingNote);
 	}
 
 	static void remove(Cst.Doc doc, ConfigPath path) {

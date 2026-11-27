@@ -1,9 +1,9 @@
 package pl.skidam.tomledit;
 
-import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Predicate;
 
 /**
  * Structured concrete syntax tree for TOML 1.1.0.
@@ -102,6 +102,28 @@ final class Cst {
 		Tok bom;
 		final List<Item> rootItems = new ArrayList<>();
 		final List<Section> sections = new ArrayList<>();
+		CstNavigator.SectionIndex sectionIndex;
+
+		void addSection(int index, Section section) {
+			sections.add(index, section);
+			sectionIndex = null;
+		}
+
+		void removeSections(Predicate<Section> filter) {
+			if (sections.removeIf(filter)) {
+				sectionIndex = null;
+			}
+		}
+
+		void removeAllSections(List<Section> toRemove) {
+			if (sections.removeAll(toRemove)) {
+				sectionIndex = null;
+			}
+		}
+
+		void invalidateSectionIndex() {
+			sectionIndex = null;
+		}
 	}
 
 	sealed interface Val permits Scalar, Arr, InlineTable {}
@@ -229,11 +251,73 @@ final class Cst {
 	// ------------------------------------------------------------------ rendering
 
 	static byte[] render(Doc doc) {
-		ByteArrayOutputStream out = new ByteArrayOutputStream();
-		if (doc.bom != null) writeTok(doc.bom, out);
-		for (Item item : doc.rootItems) renderItem(item, out);
-		for (Section section : doc.sections) renderSection(section, out);
-		return out.toByteArray();
+		int total = byteLength(doc);
+		byte[] out = new byte[total];
+		int offset = 0;
+		if (doc.bom != null) offset = writeTok(doc.bom, out, offset);
+		for (Item item : doc.rootItems) offset = renderItem(item, out, offset);
+		for (Section section : doc.sections) offset = renderSection(section, out, offset);
+		return out;
+	}
+
+	private static int byteLength(Doc doc) {
+		int len = doc.bom != null ? doc.bom.bytes().length : 0;
+		for (Item item : doc.rootItems) len += itemLength(item);
+		for (Section section : doc.sections) len += sectionLength(section);
+		return len;
+	}
+
+	private static int sectionLength(Section section) {
+		int len = 0;
+		for (TriviaLine comment : section.leadingComments) len += toksLength(comment.tokens);
+		len += toksLength(section.leadingWs);
+		len += section.openBracket.bytes().length;
+		len += toksLength(section.preKeyWs);
+		len += toksLength(section.headerKey.tokens);
+		len += toksLength(section.postKeyWs);
+		len += section.closeBracket.bytes().length;
+		len += toksLength(section.trailingTrivia);
+		for (Item item : section.items) len += itemLength(item);
+		return len;
+	}
+
+	private static int itemLength(Item item) {
+		if (item instanceof TriviaLine trivia) return toksLength(trivia.tokens);
+		Entry entry = (Entry) item;
+		int len = 0;
+		for (TriviaLine comment : entry.leadingComments) len += toksLength(comment.tokens);
+		len += toksLength(entry.leadingWs);
+		len += toksLength(entry.key.tokens);
+		len += toksLength(entry.eqTrivia);
+		len += valLength(entry.value);
+		len += toksLength(entry.trailingTrivia);
+		return len;
+	}
+
+	private static int valLength(Val val) {
+		if (val instanceof Scalar scalar) return scalar.token.bytes().length;
+		if (val instanceof Arr arr) {
+			int len = arr.openBracket.bytes().length + arr.closeBracket.bytes().length + toksLength(arr.trailingTrivia);
+			for (ArrayItem item : arr.items) {
+				len += toksLength(item.leadingTrivia) + valLength(item.value) + toksLength(item.postValueTrivia)
+						+ (item.comma != null ? item.comma.bytes().length : 0) + toksLength(item.trailingSameLineTrivia);
+			}
+			return len;
+		}
+		InlineTable tbl = (InlineTable) val;
+		int len = tbl.openBrace.bytes().length + tbl.closeBrace.bytes().length + toksLength(tbl.trailingTrivia);
+		for (InlineEntry entry : tbl.entries) {
+			len += toksLength(entry.leadingTrivia) + toksLength(entry.key.tokens) + toksLength(entry.eqTrivia)
+					+ valLength(entry.value) + toksLength(entry.postValueTrivia)
+					+ (entry.comma != null ? entry.comma.bytes().length : 0) + toksLength(entry.trailingSameLineTrivia);
+		}
+		return len;
+	}
+
+	private static int toksLength(List<Tok> toks) {
+		int len = 0;
+		for (Tok tok : toks) len += tok.bytes().length;
+		return len;
 	}
 
 	/**
@@ -284,67 +368,72 @@ final class Cst {
 		}
 	}
 
-	private static void renderSection(Section section, ByteArrayOutputStream out) {
-		for (TriviaLine comment : section.leadingComments) writeToks(comment.tokens, out);
-		writeToks(section.leadingWs, out);
-		writeTok(section.openBracket, out);
-		writeToks(section.preKeyWs, out);
-		writeToks(section.headerKey.tokens, out);
-		writeToks(section.postKeyWs, out);
-		writeTok(section.closeBracket, out);
-		writeToks(section.trailingTrivia, out);
-		for (Item item : section.items) renderItem(item, out);
+	private static int renderSection(Section section, byte[] out, int offset) {
+		for (TriviaLine comment : section.leadingComments) offset = writeToks(comment.tokens, out, offset);
+		offset = writeToks(section.leadingWs, out, offset);
+		offset = writeTok(section.openBracket, out, offset);
+		offset = writeToks(section.preKeyWs, out, offset);
+		offset = writeToks(section.headerKey.tokens, out, offset);
+		offset = writeToks(section.postKeyWs, out, offset);
+		offset = writeTok(section.closeBracket, out, offset);
+		offset = writeToks(section.trailingTrivia, out, offset);
+		for (Item item : section.items) offset = renderItem(item, out, offset);
+		return offset;
 	}
 
-	private static void renderItem(Item item, ByteArrayOutputStream out) {
+	private static int renderItem(Item item, byte[] out, int offset) {
 		if (item instanceof TriviaLine trivia) {
-			writeToks(trivia.tokens, out);
-		} else if (item instanceof Entry entry) {
-			for (TriviaLine comment : entry.leadingComments) writeToks(comment.tokens, out);
-			writeToks(entry.leadingWs, out);
-			writeToks(entry.key.tokens, out);
-			writeToks(entry.eqTrivia, out);
-			renderVal(entry.value, out);
-			writeToks(entry.trailingTrivia, out);
+			return writeToks(trivia.tokens, out, offset);
 		}
+		Entry entry = (Entry) item;
+		for (TriviaLine comment : entry.leadingComments) offset = writeToks(comment.tokens, out, offset);
+		offset = writeToks(entry.leadingWs, out, offset);
+		offset = writeToks(entry.key.tokens, out, offset);
+		offset = writeToks(entry.eqTrivia, out, offset);
+		offset = renderVal(entry.value, out, offset);
+		return writeToks(entry.trailingTrivia, out, offset);
 	}
 
-	private static void renderVal(Val val, ByteArrayOutputStream out) {
+	private static int renderVal(Val val, byte[] out, int offset) {
 		if (val instanceof Scalar scalar) {
-			writeTok(scalar.token, out);
-		} else if (val instanceof Arr arr) {
-			writeTok(arr.openBracket, out);
-			for (ArrayItem item : arr.items) {
-				writeToks(item.leadingTrivia, out);
-				renderVal(item.value, out);
-				writeToks(item.postValueTrivia, out);
-				if (item.comma != null) writeTok(item.comma, out);
-				writeToks(item.trailingSameLineTrivia, out);
-			}
-			writeToks(arr.trailingTrivia, out);
-			writeTok(arr.closeBracket, out);
-		} else if (val instanceof InlineTable tbl) {
-			writeTok(tbl.openBrace, out);
-			for (InlineEntry entry : tbl.entries) {
-				writeToks(entry.leadingTrivia, out);
-				writeToks(entry.key.tokens, out);
-				writeToks(entry.eqTrivia, out);
-				renderVal(entry.value, out);
-				writeToks(entry.postValueTrivia, out);
-				if (entry.comma != null) writeTok(entry.comma, out);
-				writeToks(entry.trailingSameLineTrivia, out);
-			}
-			writeToks(tbl.trailingTrivia, out);
-			writeTok(tbl.closeBrace, out);
+			return writeTok(scalar.token, out, offset);
 		}
+		if (val instanceof Arr arr) {
+			offset = writeTok(arr.openBracket, out, offset);
+			for (ArrayItem item : arr.items) {
+				offset = writeToks(item.leadingTrivia, out, offset);
+				offset = renderVal(item.value, out, offset);
+				offset = writeToks(item.postValueTrivia, out, offset);
+				if (item.comma != null) offset = writeTok(item.comma, out, offset);
+				offset = writeToks(item.trailingSameLineTrivia, out, offset);
+			}
+			offset = writeToks(arr.trailingTrivia, out, offset);
+			return writeTok(arr.closeBracket, out, offset);
+		}
+		InlineTable tbl = (InlineTable) val;
+		offset = writeTok(tbl.openBrace, out, offset);
+		for (InlineEntry entry : tbl.entries) {
+			offset = writeToks(entry.leadingTrivia, out, offset);
+			offset = writeToks(entry.key.tokens, out, offset);
+			offset = writeToks(entry.eqTrivia, out, offset);
+			offset = renderVal(entry.value, out, offset);
+			offset = writeToks(entry.postValueTrivia, out, offset);
+			if (entry.comma != null) offset = writeTok(entry.comma, out, offset);
+			offset = writeToks(entry.trailingSameLineTrivia, out, offset);
+		}
+		offset = writeToks(tbl.trailingTrivia, out, offset);
+		return writeTok(tbl.closeBrace, out, offset);
 	}
 
-	private static void writeToks(List<Tok> toks, ByteArrayOutputStream out) {
-		for (Tok tok : toks) writeTok(tok, out);
+	private static int writeToks(List<Tok> toks, byte[] out, int offset) {
+		for (Tok tok : toks) offset = writeTok(tok, out, offset);
+		return offset;
 	}
 
-	private static void writeTok(Tok tok, ByteArrayOutputStream out) {
-		out.writeBytes(tok.bytes());
+	private static int writeTok(Tok tok, byte[] out, int offset) {
+		byte[] bytes = tok.bytes();
+		System.arraycopy(bytes, 0, out, offset, bytes.length);
+		return offset + bytes.length;
 	}
 
 	// ------------------------------------------------------------------ semantic derivation

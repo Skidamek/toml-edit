@@ -97,6 +97,11 @@ class CanonicalWriterTest {
 
 		TomlValue.Table badSurrogate = TomlValue.table().put("s", TomlValue.str("a\uD800b"));
 		assertThrows(TomlEditException.class, () -> TomlEdit.canonical(badSurrogate));
+		assertThrows(TomlEditException.class, () -> TomlEdit.canonicalString(badSurrogate));
+
+		TomlValue.Table ok = TomlValue.table().put("k", TomlValue.integer(1));
+		assertEquals("k = 1\n", TomlEdit.canonicalString(ok));
+		assertEquals("# doc\nk = 1\n", TomlEdit.canonicalString(ok, Comments.builder().put(ConfigPath.of("k"), "doc").build()));
 
 		assertThrows(TomlEditException.class, () -> TomlValue.localDate(LocalDate.of(12345, 1, 1)));
 		assertThrows(TomlEditException.class, () -> TomlValue.localDate(LocalDate.of(12345, 1, 1), "12345-01-01"));

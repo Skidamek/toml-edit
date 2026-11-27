@@ -36,7 +36,9 @@ class ModelContractTest {
 		assertThrows(IllegalArgumentException.class, () -> ConfigPath.of());
 		assertThrows(IllegalArgumentException.class, () -> ConfigPath.of("a", -1));
 		assertThrows(IllegalArgumentException.class, () -> ConfigPath.of("a", 1.5));
-		assertThrows(IllegalArgumentException.class, () -> ConfigPath.of("a", (Object) null));
+		assertThrows(NullPointerException.class, () -> ConfigPath.of("a", (Object) null));
+		assertThrows(NullPointerException.class, () -> TomlEdit.parse((byte[]) null));
+		assertThrows(NullPointerException.class, () -> TomlEdit.parse((String) null));
 	}
 
 	@Test
@@ -91,6 +93,28 @@ class ModelContractTest {
 		assertThrows(NullPointerException.class, () -> table.put(null, TomlValue.bool(true)));
 		assertThrows(NullPointerException.class, () -> table.put("k", null));
 		assertThrows(UnsupportedOperationException.class, () -> table.members().put("x", TomlValue.bool(false)));
+
+		// Mutation, path lookup, Iterable factory, and deep copy
+		TomlValue.Table nested = TomlValue.table().put("outer", TomlValue.table().put("list",
+				TomlValue.array(List.of(TomlValue.str("x"), TomlValue.str("y")))));
+		assertEquals(TomlValue.str("y"), nested.get(ConfigPath.of("outer", "list", 1)));
+		assertEquals(nested, nested.get(ConfigPath.root()));
+		assertEquals(null, nested.get(ConfigPath.of("outer", "list", 5)));
+		assertEquals(null, nested.get(ConfigPath.of("missing", "x")));
+
+		TomlValue.Table cloned = nested.copy();
+		TomlValue.Array arr = cloned.getTable("outer").orElseThrow().getArray("list").orElseThrow();
+		assertEquals(TomlValue.str("x"), arr.set(0, TomlValue.str("z")));
+		assertEquals(TomlValue.str("y"), arr.remove(1));
+		assertEquals(TomlValue.str("x"), nested.get(ConfigPath.of("outer", "list", 0)));
+		assertEquals(2, nested.getTable("outer").orElseThrow().getArray("list").orElseThrow().size());
+		assertEquals(TomlValue.integer(25565), table.remove("port"));
+		assertFalse(table.containsKey("port"));
+		assertEquals(null, table.remove("port"));
+
+		TomlValue.Table cyclic = TomlValue.table();
+		cyclic.put("self", cyclic);
+		assertThrows(TomlEditException.class, cyclic::copy);
 	}
 
 	@Test

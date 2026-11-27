@@ -55,9 +55,9 @@ public record ConfigPath(List<Segment> segments) {
 	 * @param segments ordered list of non-null {@link Segment}s
 	 */
 	public ConfigPath {
-		if (segments == null) throw new IllegalArgumentException("segments must not be null");
+		Objects.requireNonNull(segments, "segments");
 		for (Segment segment : segments) {
-			if (segment == null) throw new IllegalArgumentException("path segment must not be null");
+			Objects.requireNonNull(segment, "segment");
 		}
 		segments = List.copyOf(segments);
 	}
@@ -79,7 +79,8 @@ public record ConfigPath(List<Segment> segments) {
 	 * @return constructed {@link ConfigPath}
 	 */
 	public static ConfigPath of(Object... segments) {
-		if (segments == null || segments.length == 0) throw new IllegalArgumentException("empty path");
+		Objects.requireNonNull(segments, "segments");
+		if (segments.length == 0) throw new IllegalArgumentException("empty path");
 		List<Segment> list = new ArrayList<>(segments.length);
 		for (Object segment : segments) list.add(toSegment(segment));
 		return new ConfigPath(list);
@@ -145,7 +146,7 @@ public record ConfigPath(List<Segment> segments) {
 	 * @return combined {@link ConfigPath}
 	 */
 	public ConfigPath concat(ConfigPath other) {
-		if (other == null) throw new IllegalArgumentException("other must not be null");
+		Objects.requireNonNull(other, "other");
 		List<Segment> next = new ArrayList<>(segments.size() + other.segments.size());
 		next.addAll(segments);
 		next.addAll(other.segments);
@@ -159,7 +160,7 @@ public record ConfigPath(List<Segment> segments) {
 	 * @return {@code true} if {@code prefix} is a prefix of this path
 	 */
 	public boolean startsWith(ConfigPath prefix) {
-		if (prefix == null) throw new IllegalArgumentException("prefix must not be null");
+		Objects.requireNonNull(prefix, "prefix");
 		if (prefix.segments.size() > segments.size()) return false;
 		return segments.subList(0, prefix.segments.size()).equals(prefix.segments);
 	}
@@ -175,6 +176,7 @@ public record ConfigPath(List<Segment> segments) {
 	}
 
 	private static Segment toSegment(Object segment) {
+		Objects.requireNonNull(segment, "segment");
 		if (segment instanceof Segment s) return s;
 		if (segment instanceof String k) return new Segment.Key(k);
 		if (segment instanceof Integer idx) return new Segment.Index(idx);

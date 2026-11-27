@@ -18,7 +18,7 @@ final class CstSectionEditor {
 	static void replaceSectionBody(Cst.Doc doc, Cst.Section section, ConfigPath sectionPath, TomlValue.Table newTbl) {
 		byte[] nl = CstEntryEditor.detectSectionNewline(section, CstEntryEditor.detectDocNewline(doc));
 		CstNavigator.SectionIndex index = CstNavigator.SectionIndex.of(doc);
-		doc.sections.removeIf(s -> {
+		doc.removeSections(s -> {
 			if (s == section) return false;
 			ConfigPath sp = index.pathOf().get(s);
 			return sp != null && sp.size() > sectionPath.size() && sp.startsWith(sectionPath);
@@ -28,12 +28,12 @@ final class CstSectionEditor {
 			section.trailingTrivia.add(new Cst.Tok(Cst.TokKind.NL, nl));
 		}
 		int subInsert = doc.sections.indexOf(section) + 1;
-		populateSectionMembers(doc, section, sectionPath, subInsert, newTbl, nl);
+		populateSectionMembers(doc, section, sectionPath, subInsert, newTbl, Comments.NONE, nl);
 	}
 
 	static void removeSubtree(Cst.Doc doc, ConfigPath path) {
 		CstNavigator.SectionIndex index = CstNavigator.SectionIndex.of(doc);
-		doc.sections.removeIf(s -> {
+		doc.removeSections(s -> {
 			ConfigPath sp = index.pathOf().get(s);
 			return sp != null && sp.startsWith(path);
 		});
@@ -68,7 +68,7 @@ final class CstSectionEditor {
 		return doc.sections.size();
 	}
 
-	static int appendTableSection(Cst.Doc doc, int insertIdx, ConfigPath path, TomlValue.Table tbl, String comment, byte[] nl) {
+	static int appendTableSection(Cst.Doc doc, int insertIdx, ConfigPath path, TomlValue.Table tbl, Comments comments, byte[] nl) {
 		ensureEndsWithNewlineBefore(doc, insertIdx, nl);
 		boolean hasDirect = false;
 		boolean hasSubSection = false;
@@ -76,6 +76,7 @@ final class CstSectionEditor {
 			if (v instanceof TomlValue.Table || (v instanceof TomlValue.Array arr && Cst.isArrayOfTables(arr))) hasSubSection = true;
 			else hasDirect = true;
 		}
+		String comment = comments.get(path).orElse(null);
 		boolean emitHeader = hasDirect || comment != null || !hasSubSection;
 		Cst.Section sec = null;
 		int nextIdx = insertIdx;
@@ -83,16 +84,25 @@ final class CstSectionEditor {
 			sec = createAndInsertSection(doc, nextIdx, false, path, comment, nl);
 			nextIdx++;
 		}
-		return populateSectionMembers(doc, sec, path, nextIdx, tbl, nl);
+		return populateSectionMembers(doc, sec, path, nextIdx, tbl, comments, nl);
 	}
 
-	static int appendArrayOfTablesSections(Cst.Doc doc, int insertIdx, ConfigPath path, TomlValue.Array arr, String comment, byte[] nl) {
+	static int appendArrayOfTablesSections(Cst.Doc doc, int insertIdx, ConfigPath path, TomlValue.Array arr, Comments comments, byte[] nl) {
 		int nextIdx = insertIdx;
 		for (int i = 0; i < arr.size(); i++) {
 			TomlValue.Table elem = (TomlValue.Table) arr.get(i);
-			nextIdx = appendSingleArrayTableElement(doc, nextIdx, path, i, elem, i == 0 ? comment : null, nl);
+			String arrayComment = i == 0 ? comments.get(path).orElse(null) : null;
+			String elemComment = comments.get(path.appended(i)).orElse(null);
+			String headerComment = joinComments(arrayComment, elemComment);
+			nextIdx = appendSingleArrayTableElement(doc, nextIdx, path, i, elem, headerComment, comments, nl);
 		}
 		return nextIdx;
+	}
+
+	private static String joinComments(String first, String second) {
+		if (first == null) return second;
+		if (second == null) return first;
+		return first + "\n" + second;
 	}
 
 	static Cst.Section materializeSectionHeader(Cst.Doc doc, ConfigPath path, String comment, byte[] nl) {
@@ -117,7 +127,7 @@ final class CstSectionEditor {
 			throw new TomlEditException("array index " + index + " out of range (size " + size + ")", aot.path());
 		}
 		if (!(value instanceof TomlValue.Table tbl)) {
-			TomlValue.Array existing = (TomlValue.Array) CstNavigator.valueAt(Cst.toTable(doc), aot.path());
+			TomlValue.Array existing = (TomlValue.Array) Cst.toTable(doc).get(aot.path());
 			TomlValue.Array updated = TomlValue.array();
 			for (int i = 0; i < index; i++) updated.add(existing.get(i));
 			updated.add(value);
@@ -129,7 +139,7 @@ final class CstSectionEditor {
 		int insertIdx = index < size
 				? doc.sections.indexOf(aot.sections().get(index))
 				: findSectionInsertIndex(doc, aot.path().appended(size - 1));
-		appendSingleArrayTableElement(doc, insertIdx, aot.path(), index, tbl, null, nl);
+		appendSingleArrayTableElement(doc, insertIdx, aot.path(), index, tbl, null, Comments.NONE, nl);
 	}
 
 	static void arrayOfTablesRemove(Cst.Doc doc, CstNavigator.ArrayOfTablesTarget aot, int index) {
@@ -286,10 +296,11 @@ final class CstSectionEditor {
 				matchedSections.add(sec);
 			}
 		}
+		if (!matchedSections.isEmpty()) doc.invalidateSectionIndex();
 
 		if (sameParent) return;
 
-		doc.sections.removeAll(matchedSections);
+		doc.removeAllSections(matchedSections);
 
 		if (!movedDotted.isEmpty()) {
 			relocateDottedEntries(doc, from, to, movedDotted, movedDottedPaths, nl);
@@ -299,7 +310,7 @@ final class CstSectionEditor {
 			ensureEndsWithNewlineBefore(doc, insertIdx, nl);
 			addSectionSeparatorBlankLineBefore(doc, insertIdx, nl);
 			for (Cst.Section sec : matchedSections) {
-				doc.sections.add(insertIdx++, sec);
+				doc.addSection(insertIdx++, sec);
 			}
 			if (insertIdx < doc.sections.size()) {
 				Cst.Section lastMoved = matchedSections.get(matchedSections.size() - 1);
@@ -338,30 +349,32 @@ final class CstSectionEditor {
 		if (insertIdx < doc.sections.size()) {
 			sec.items.add(new Cst.TriviaLine(List.of(new Cst.Tok(Cst.TokKind.NL, nl))));
 		}
-		doc.sections.add(insertIdx, sec);
+		doc.addSection(insertIdx, sec);
 		return sec;
 	}
 
 	private static int populateSectionMembers(Cst.Doc doc, Cst.Section sec, ConfigPath sectionPath,
-			int nextIdx, TomlValue.Table tbl, byte[] nl) {
+			int nextIdx, TomlValue.Table tbl, Comments comments, byte[] nl) {
 		for (Map.Entry<String, TomlValue> e : tbl.members().entrySet()) {
+			ConfigPath childPath = sectionPath.appended(e.getKey());
 			TomlValue v = e.getValue();
 			if (v instanceof TomlValue.Table sub) {
-				nextIdx = appendTableSection(doc, nextIdx, sectionPath.appended(e.getKey()), sub, null, nl);
+				nextIdx = appendTableSection(doc, nextIdx, childPath, sub, comments, nl);
 			} else if (v instanceof TomlValue.Array arr && Cst.isArrayOfTables(arr)) {
-				nextIdx = appendArrayOfTablesSections(doc, nextIdx, sectionPath.appended(e.getKey()), arr, null, nl);
+				nextIdx = appendArrayOfTablesSections(doc, nextIdx, childPath, arr, comments, nl);
 			} else if (sec != null) {
-				CstEntryEditor.insertEntryIntoItemList(sec.items, e.getKey(), v, null, null, nl);
+				String comment = comments.get(childPath).orElse(null);
+				CstEntryEditor.insertEntryIntoItemList(sec.items, e.getKey(), v, comment, null, nl);
 			}
 		}
 		return nextIdx;
 	}
 
 	private static int appendSingleArrayTableElement(Cst.Doc doc, int insertIdx, ConfigPath path, int elemIndex,
-			TomlValue.Table elem, String comment, byte[] nl) {
+			TomlValue.Table elem, String comment, Comments comments, byte[] nl) {
 		ensureEndsWithNewlineBefore(doc, insertIdx, nl);
 		Cst.Section sec = createAndInsertSection(doc, insertIdx, true, path, comment, nl);
-		return populateSectionMembers(doc, sec, path.appended(elemIndex), insertIdx + 1, elem, nl);
+		return populateSectionMembers(doc, sec, path.appended(elemIndex), insertIdx + 1, elem, comments, nl);
 	}
 
 	private static TomlValue.Array mergeInsertOnly(List<TomlValue> docElems, List<TomlValue> modelElems) {

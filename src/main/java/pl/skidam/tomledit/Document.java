@@ -1,20 +1,34 @@
 package pl.skidam.tomledit;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 /**
  * Parsed TOML 1.1.0 document holding the lossless concrete syntax tree.
  *
  * <p>Every mutating operation is atomic (INV-5): if an invalid argument or path throws
- * {@link TomlEditException}, the document's bytes and tree remain unchanged. Not thread-safe.
+ * {@link TomlEditException}, the document's bytes and tree remain unchanged. Multiple operations
+ * can be grouped into one atomic transaction with {@link #atomic(Consumer)}. Not thread-safe.
  */
 public final class Document implements ParseResult {
 	private Cst.Doc cst;
 	private byte[] textCache;
+	private boolean inTransaction;
 
 	Document(Cst.Doc cst, byte[] originalBytes) {
 		this.cst = cst;
 		this.textCache = originalBytes;
+	}
+
+	/**
+	 * Creates a new empty TOML document.
+	 *
+	 * @return empty {@link Document}
+	 */
+	public static Document empty() {
+		return new Document(new Cst.Doc(), new byte[0]);
 	}
 
 	@Override
@@ -43,6 +57,16 @@ public final class Document implements ParseResult {
 	}
 
 	/**
+	 * Returns the current document decoded as a UTF-8 {@link String}.
+	 *
+	 * @return exact document text
+	 */
+	public String textString() {
+		if (textCache == null) textCache = Cst.render(cst);
+		return new String(textCache, StandardCharsets.UTF_8);
+	}
+
+	/**
 	 * Returns the semantic TOML table derived directly from the CST. Returns a fresh copy so caller
 	 * mutations cannot desync the CST.
 	 *
@@ -50,6 +74,43 @@ public final class Document implements ParseResult {
 	 */
 	public TomlValue.Table tree() {
 		return Cst.toTable(cst);
+	}
+
+	/**
+	 * Returns a typed {@link TableReader} over a fresh semantic snapshot of this document.
+	 *
+	 * @return root {@link TableReader}
+	 */
+	public TableReader reader() {
+		return TableReader.of(tree());
+	}
+
+	/**
+	 * Returns {@code true} if {@code path} resolves to an existing entry, table, section, or array
+	 * element in this document.
+	 *
+	 * @param path target path
+	 * @return {@code true} when present
+	 */
+	public boolean has(ConfigPath path) {
+		Objects.requireNonNull(path, "path");
+		return CstNavigator.resolve(cst, path) != null;
+	}
+
+	/**
+	 * Executes multiple edits against this document as a single atomic transaction. If {@code edits}
+	 * throws any {@link RuntimeException}, all changes made within the block are rolled back so the
+	 * document stays byte-for-byte unchanged. Grouping sequential edits also avoids intermediate
+	 * snapshots.
+	 *
+	 * <p>Let exceptions propagate out of {@code edits} to trigger rollback; catching a failed edit
+	 * inside the block does not roll back that individual step.
+	 *
+	 * @param edits batch of document mutations
+	 */
+	public void atomic(Consumer<Document> edits) {
+		Objects.requireNonNull(edits, "edits");
+		atomicEdit(() -> edits.accept(this));
 	}
 
 	Cst.Doc cst() {
@@ -65,8 +126,9 @@ public final class Document implements ParseResult {
 	 * @param value replacement value
 	 */
 	public void set(ConfigPath path, TomlValue value) {
-		requireArg(path, "path");
-		requireArg(value, "value");
+		Objects.requireNonNull(path, "path");
+		Objects.requireNonNull(value, "value");
+		TomlTrees.validateForEdit(value, keyDepth(path));
 		atomicEdit(() -> CstEntryEditor.set(cst, path, value));
 	}
 
@@ -79,8 +141,9 @@ public final class Document implements ParseResult {
 	 * @param value element to insert
 	 */
 	public void arrayInsert(ConfigPath path, int index, TomlValue value) {
-		requireArg(path, "path");
-		requireArg(value, "value");
+		Objects.requireNonNull(path, "path");
+		Objects.requireNonNull(value, "value");
+		TomlTrees.validateForEdit(value, keyDepth(path));
 		atomicEdit(() -> {
 			CstNavigator.Target target = CstNavigator.requireTarget(cst, path);
 			if (target instanceof CstNavigator.ArrayOfTablesTarget aot) {
@@ -99,7 +162,7 @@ public final class Document implements ParseResult {
 	 * @param index element index in {@code [0, size)}
 	 */
 	public void arrayRemove(ConfigPath path, int index) {
-		requireArg(path, "path");
+		Objects.requireNonNull(path, "path");
 		atomicEdit(() -> {
 			CstNavigator.Target target = CstNavigator.requireTarget(cst, path);
 			if (target instanceof CstNavigator.ArrayOfTablesTarget aot) {
@@ -113,13 +176,14 @@ public final class Document implements ParseResult {
 
 	/**
 	 * Reads the contiguous attached comment lines above an entry, section header, array-of-tables,
-	 * inline entry, or array element.
+	 * inline entry, or array element. Returns empty when {@code path} is absent or has no attached
+	 * comment.
 	 *
-	 * @param path existing target path
+	 * @param path target path
 	 * @return optional comment text (stripped of leading {@code #} markers)
 	 */
 	public Optional<String> attachedComment(ConfigPath path) {
-		requireArg(path, "path");
+		Objects.requireNonNull(path, "path");
 		return CstEntryEditor.attachedComment(cst, path);
 	}
 
@@ -131,7 +195,7 @@ public final class Document implements ParseResult {
 	 * @param comment new comment text, or {@code null} to remove
 	 */
 	public void setComment(ConfigPath path, String comment) {
-		requireArg(path, "path");
+		Objects.requireNonNull(path, "path");
 		atomicEdit(() -> CstEntryEditor.setComment(cst, path, comment));
 	}
 
@@ -146,9 +210,10 @@ public final class Document implements ParseResult {
 	 * @param comment optional attached comment text, or {@code null}
 	 */
 	public void insertMember(ConfigPath parentPath, String key, TomlValue value, String comment) {
-		requireArg(parentPath, "parentPath");
-		requireArg(key, "key");
-		requireArg(value, "value");
+		Objects.requireNonNull(parentPath, "parentPath");
+		Objects.requireNonNull(key, "key");
+		Objects.requireNonNull(value, "value");
+		TomlTrees.validateForEdit(value, keyDepth(parentPath) + 1);
 		atomicEdit(() -> CstEntryEditor.insertMember(cst, parentPath, key, value, comment, null));
 	}
 
@@ -158,7 +223,7 @@ public final class Document implements ParseResult {
 	 * @param path existing member or section path
 	 */
 	public void removeMember(ConfigPath path) {
-		requireArg(path, "path");
+		Objects.requireNonNull(path, "path");
 		atomicEdit(() -> CstEntryEditor.removeMember(cst, path));
 	}
 
@@ -172,8 +237,9 @@ public final class Document implements ParseResult {
 	 * @param policy array reconciliation strategy
 	 */
 	public void reconcile(TomlValue.Table model, ReconcilePolicy policy) {
-		requireArg(model, "model");
-		requireArg(policy, "policy");
+		Objects.requireNonNull(model, "model");
+		Objects.requireNonNull(policy, "policy");
+		TomlTrees.validateForEdit(model, 0);
 		atomicEdit(() -> DocumentEditor.reconcile(cst, model, policy));
 	}
 
@@ -186,8 +252,9 @@ public final class Document implements ParseResult {
 	 * @param comment optional attached comment text, or {@code null}
 	 */
 	public void ensure(ConfigPath path, TomlValue defaultValue, String comment) {
-		requireArg(path, "path");
-		requireArg(defaultValue, "defaultValue");
+		Objects.requireNonNull(path, "path");
+		Objects.requireNonNull(defaultValue, "defaultValue");
+		TomlTrees.validateForEdit(defaultValue, keyDepth(path));
 		atomicEdit(() -> DocumentEditor.ensure(cst, path, defaultValue, comment));
 	}
 
@@ -199,8 +266,8 @@ public final class Document implements ParseResult {
 	 * @param to destination member path (if already present, drops {@code from} and keeps {@code to})
 	 */
 	public void rename(ConfigPath from, ConfigPath to) {
-		requireArg(from, "from");
-		requireArg(to, "to");
+		Objects.requireNonNull(from, "from");
+		Objects.requireNonNull(to, "to");
 		atomicEdit(() -> DocumentEditor.rename(cst, from, to));
 	}
 
@@ -210,14 +277,23 @@ public final class Document implements ParseResult {
 	 * @param path target member path
 	 */
 	public void remove(ConfigPath path) {
-		requireArg(path, "path");
+		Objects.requireNonNull(path, "path");
 		atomicEdit(() -> DocumentEditor.remove(cst, path));
 	}
 
 	// ------------------------------------------------------------------ atomicity & helpers
 
 	void atomicEdit(Runnable action) {
+		if (inTransaction) {
+			try {
+				action.run();
+			} finally {
+				textCache = null;
+			}
+			return;
+		}
 		byte[] snapshot = textCache != null ? textCache : Cst.render(cst);
+		inTransaction = true;
 		try {
 			action.run();
 			Cst.validateDepth(cst, TomlParser.MAX_DEPTH);
@@ -226,16 +302,22 @@ public final class Document implements ParseResult {
 			this.cst = TomlParser.parse(snapshot);
 			this.textCache = snapshot;
 			throw e;
+		} finally {
+			inTransaction = false;
 		}
+	}
+
+	private static int keyDepth(ConfigPath path) {
+		int depth = 0;
+		for (ConfigPath.Segment seg : path.segments()) {
+			if (seg instanceof ConfigPath.Segment.Key) depth++;
+		}
+		return depth;
 	}
 
 	private static Cst.Arr asArray(CstNavigator.Target target, ConfigPath path) {
 		Cst.Arr arr = target.asArray();
 		if (arr != null) return arr;
 		throw new TomlEditException("path is not an array: " + path, path);
-	}
-
-	private static void requireArg(Object arg, String name) {
-		if (arg == null) throw new TomlEditException(name + " must not be null");
 	}
 }

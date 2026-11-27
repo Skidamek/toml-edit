@@ -114,7 +114,7 @@ final class TomlParser {
 			List<Cst.TriviaLine> attachedComments = popLeadingComments(doc, currentSection);
 			if (c == '[') {
 				currentSection = parseSectionHeader(attachedComments, leadingWs);
-				doc.sections.add(currentSection);
+				doc.addSection(doc.sections.size(), currentSection);
 				continue;
 			}
 			Cst.Entry entry = parseEntry(attachedComments, leadingWs);

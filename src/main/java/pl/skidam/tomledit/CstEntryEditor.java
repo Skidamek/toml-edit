@@ -3,6 +3,7 @@ package pl.skidam.tomledit;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -24,7 +25,7 @@ final class CstEntryEditor {
 			vt.setValue(Cst.parseInlineVal(value));
 			return;
 		}
-		TomlValue existing = CstNavigator.valueAt(Cst.toTable(doc), path);
+		TomlValue existing = Cst.toTable(doc).get(path);
 		if (value.equals(existing)) return;
 
 		if (target instanceof CstNavigator.SectionTarget st) {
@@ -55,7 +56,12 @@ final class CstEntryEditor {
 	}
 
 	static void insertMember(Cst.Doc doc, ConfigPath parentPath, String key, TomlValue value, String comment, String trailingNote) {
-		insertMemberValue(doc, parentPath, key, value, null, comment, trailingNote);
+		Comments comments = comment == null ? Comments.NONE : Comments.of(null, Map.of(parentPath.appended(key), comment));
+		insertMemberValue(doc, parentPath, key, value, null, comments, trailingNote);
+	}
+
+	static void insertMember(Cst.Doc doc, ConfigPath parentPath, String key, TomlValue value, Comments comments) {
+		insertMemberValue(doc, parentPath, key, value, null, comments, null);
 	}
 
 	/**
@@ -64,13 +70,14 @@ final class CstEntryEditor {
 	 * re-formatting from {@code value}.
 	 */
 	static void insertMemberValue(Cst.Doc doc, ConfigPath parentPath, String key, TomlValue value, Cst.Val preservedVal,
-			String comment, String trailingNote) {
+			Comments comments, String trailingNote) {
 		ConfigPath fullPath = parentPath.appended(key);
 		if (CstNavigator.resolve(doc, fullPath) != null) {
 			throw new TomlEditException("member already exists: " + fullPath, fullPath);
 		}
 		CstNavigator.Target parent = CstNavigator.requireTarget(doc, parentPath);
 		byte[] nl = detectDocNewline(doc);
+		String comment = comments.get(fullPath).orElse(null);
 
 		// Case 1: Inline table parent (including dotted virtual table inside an inline table)
 		if (parent instanceof CstNavigator.VirtualInlineTableTarget vit) {
@@ -92,12 +99,12 @@ final class CstEntryEditor {
 		// Case 2: Table or all-table array value -> emit section(s) placed right after parent's subtree
 		if (preservedVal == null && value instanceof TomlValue.Table tbl) {
 			int insertAt = CstSectionEditor.findSectionInsertIndex(doc, parentPath);
-			CstSectionEditor.appendTableSection(doc, insertAt, fullPath, tbl, comment, nl);
+			CstSectionEditor.appendTableSection(doc, insertAt, fullPath, tbl, comments, nl);
 			return;
 		}
 		if (preservedVal == null && value instanceof TomlValue.Array arr && Cst.isArrayOfTables(arr)) {
 			int insertAt = CstSectionEditor.findSectionInsertIndex(doc, parentPath);
-			CstSectionEditor.appendArrayOfTablesSections(doc, insertAt, fullPath, arr, comment, nl);
+			CstSectionEditor.appendArrayOfTablesSections(doc, insertAt, fullPath, arr, comments, nl);
 			return;
 		}
 
@@ -146,7 +153,8 @@ final class CstEntryEditor {
 
 	static Optional<String> attachedComment(Cst.Doc doc, ConfigPath path) {
 		if (path.isRoot()) return Optional.empty();
-		CstNavigator.Target target = CstNavigator.requireTarget(doc, path);
+		CstNavigator.Target target = CstNavigator.resolve(doc, path);
+		if (target == null) return Optional.empty();
 		if (target instanceof CstNavigator.EntryTarget et) {
 			return formatLeadingComments(et.entry().leadingComments);
 		}

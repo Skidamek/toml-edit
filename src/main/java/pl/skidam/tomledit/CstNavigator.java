@@ -106,6 +106,7 @@ final class CstNavigator {
 			IdentityHashMap<Cst.Section, ConfigPath> pathOf,
 			Map<ConfigPath, List<Cst.Section>> aotByPath) {
 		static SectionIndex of(Cst.Doc doc) {
+			if (doc.sectionIndex != null) return doc.sectionIndex;
 			Map<ConfigPath, Cst.Section> byPath = new LinkedHashMap<>();
 			IdentityHashMap<Cst.Section, ConfigPath> pathOf = new IdentityHashMap<>(doc.sections.size());
 			Map<ConfigPath, List<Cst.Section>> aotByPath = new LinkedHashMap<>();
@@ -133,7 +134,9 @@ final class CstNavigator {
 					pathOf.put(section, headerBase);
 				}
 			}
-			return new SectionIndex(byPath, pathOf, aotByPath);
+			SectionIndex built = new SectionIndex(byPath, pathOf, aotByPath);
+			doc.sectionIndex = built;
+			return built;
 		}
 	}
 
@@ -146,6 +149,12 @@ final class CstNavigator {
 		// 1. Check direct entry or inline traversal from root items before indexing sections
 		Target rootHit = resolveInItems(doc.rootItems, null, ConfigPath.root(), segs, 0);
 		if (rootHit != null) return rootHit;
+
+		if (doc.sections.isEmpty()) {
+			return hasDottedDescendant(doc.rootItems, ConfigPath.root(), path)
+					? new VirtualTableTarget(path, doc.rootItems, ConfigPath.root())
+					: null;
+		}
 
 		SectionIndex index = SectionIndex.of(doc);
 
@@ -284,22 +293,6 @@ final class CstNavigator {
 	static ConfigPath appendKeys(ConfigPath base, List<String> keys) {
 		ConfigPath cur = base;
 		for (String k : keys) cur = cur.appended(k);
-		return cur;
-	}
-
-	/** Extracts the semantic {@link TomlValue} at {@code path}, or null if absent. */
-	static TomlValue valueAt(TomlValue.Table root, ConfigPath path) {
-		TomlValue cur = root;
-		for (ConfigPath.Segment seg : path.segments()) {
-			if (seg instanceof ConfigPath.Segment.Key k) {
-				if (!(cur instanceof TomlValue.Table tbl)) return null;
-				cur = tbl.get(k.name());
-			} else if (seg instanceof ConfigPath.Segment.Index idx) {
-				if (!(cur instanceof TomlValue.Array arr) || idx.index() >= arr.size()) return null;
-				cur = arr.get(idx.index());
-			}
-			if (cur == null) return null;
-		}
 		return cur;
 	}
 }

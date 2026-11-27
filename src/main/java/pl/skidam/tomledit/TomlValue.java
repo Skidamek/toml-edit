@@ -24,6 +24,18 @@ public sealed interface TomlValue
 		permits TomlValue.Table, TomlValue.Array, TomlValue.Str, TomlValue.Int, TomlValue.Float, TomlValue.Bool,
 				TomlValue.OffsetDateTimeVal, TomlValue.LocalDateTimeVal, TomlValue.LocalDateVal, TomlValue.LocalTimeVal {
 
+	/**
+	 * Returns a deep copy of this value. Immutable scalar values return {@code this}; mutable
+	 * {@link Table}s and {@link Array}s return an independent copy.
+	 *
+	 * @return deep copy of this value
+	 * @throws TomlEditException if a mutable container contains a cycle or exceeds the maximum TOML
+	 *                           nesting depth
+	 */
+	default TomlValue copy() {
+		return this;
+	}
+
 	/** Ordered mutable TOML table preserving insertion order. */
 	final class Table implements TomlValue {
 		private final LinkedHashMap<String, TomlValue> entries = new LinkedHashMap<>();
@@ -46,6 +58,17 @@ public sealed interface TomlValue
 		}
 
 		/**
+		 * Removes {@code key} from this table if present.
+		 *
+		 * @param key non-null member key
+		 * @return previous value associated with {@code key}, or {@code null} if absent
+		 */
+		public TomlValue remove(String key) {
+			Objects.requireNonNull(key, "key");
+			return entries.remove(key);
+		}
+
+		/**
 		 * Returns an unmodifiable insertion-ordered view of this table's entries.
 		 *
 		 * @return unmodifiable map of members
@@ -62,6 +85,35 @@ public sealed interface TomlValue
 		 */
 		public TomlValue get(String key) {
 			return entries.get(key);
+		}
+
+		/**
+		 * Resolves {@code path} starting from this table, returning {@code null} if any segment is
+		 * absent or cannot be traversed. {@link ConfigPath#root()} returns {@code this}.
+		 *
+		 * @param path target path relative to this table
+		 * @return value at {@code path}, or {@code null}
+		 */
+		public TomlValue get(ConfigPath path) {
+			Objects.requireNonNull(path, "path");
+			TomlValue cur = this;
+			for (ConfigPath.Segment seg : path.segments()) {
+				if (seg instanceof ConfigPath.Segment.Key k) {
+					if (!(cur instanceof Table tbl)) return null;
+					cur = tbl.get(k.name());
+				} else if (seg instanceof ConfigPath.Segment.Index idx) {
+					if (!(cur instanceof Array arr) || idx.index() >= arr.size()) return null;
+					cur = arr.get(idx.index());
+				}
+				if (cur == null) return null;
+			}
+			return cur;
+		}
+
+		@Override
+		public Table copy() {
+			TomlTrees.validateForEdit(this, 0);
+			return (Table) TomlTrees.deepCopy(this);
 		}
 
 		/**
@@ -185,6 +237,34 @@ public sealed interface TomlValue
 			Objects.requireNonNull(value, "value");
 			items.add(value);
 			return this;
+		}
+
+		/**
+		 * Replaces the element at {@code index} with {@code value}.
+		 *
+		 * @param index 0-based element index
+		 * @param value non-null replacement element
+		 * @return previous element at {@code index}
+		 */
+		public TomlValue set(int index, TomlValue value) {
+			Objects.requireNonNull(value, "value");
+			return items.set(index, value);
+		}
+
+		/**
+		 * Removes and returns the element at {@code index}.
+		 *
+		 * @param index 0-based element index
+		 * @return removed element
+		 */
+		public TomlValue remove(int index) {
+			return items.remove(index);
+		}
+
+		@Override
+		public Array copy() {
+			TomlTrees.validateForEdit(this, 0);
+			return (Array) TomlTrees.deepCopy(this);
 		}
 
 		/**
@@ -657,6 +737,20 @@ public sealed interface TomlValue
 	 * @return new array
 	 */
 	static Array array(TomlValue... elements) {
+		Objects.requireNonNull(elements, "elements");
+		Array out = new Array();
+		for (TomlValue element : elements) out.add(element);
+		return out;
+	}
+
+	/**
+	 * Creates an {@link Array} populated with {@code elements} in iteration order.
+	 *
+	 * @param elements initial elements
+	 * @return new array
+	 */
+	static Array array(Iterable<? extends TomlValue> elements) {
+		Objects.requireNonNull(elements, "elements");
 		Array out = new Array();
 		for (TomlValue element : elements) out.add(element);
 		return out;

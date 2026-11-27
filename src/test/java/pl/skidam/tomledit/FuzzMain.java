@@ -106,7 +106,7 @@ public final class FuzzMain {
 						ConfigPath p = memberPaths.get(rng.nextInt(memberPaths.size()));
 						TomlValue v = randomVal(rng);
 						doc.set(p, v);
-						if (!v.equals(CstNavigator.valueAt(doc.tree(), p))) {
+						if (!v.equals(doc.tree().get(p))) {
 							throw new AssertionError("INV-2 set value mismatch at " + p);
 						}
 						idempotenceCheck = () -> doc.set(p, v);
@@ -117,7 +117,7 @@ public final class FuzzMain {
 						TomlValue v = randomVal(rng);
 						String c = rng.nextBoolean() ? "fuzz note" : null;
 						doc.ensure(p, v, c);
-						if (CstNavigator.valueAt(doc.tree(), p) == null) {
+						if (doc.tree().get(p) == null) {
 							throw new AssertionError("INV-2 ensure did not materialize " + p);
 						}
 						idempotenceCheck = () -> doc.ensure(p, v, c);
@@ -126,7 +126,7 @@ public final class FuzzMain {
 						if (memberPaths.isEmpty()) continue;
 						ConfigPath p = memberPaths.get(rng.nextInt(memberPaths.size()));
 						doc.remove(p);
-						if (CstNavigator.valueAt(doc.tree(), p) != null) {
+						if (doc.tree().get(p) != null) {
 							throw new AssertionError("INV-2 remove left key present at " + p);
 						}
 						idempotenceCheck = () -> doc.remove(p);
@@ -140,16 +140,16 @@ public final class FuzzMain {
 							default -> tablePaths.get(rng.nextInt(tablePaths.size()));
 						};
 						ConfigPath to = toParent.appended("rn_" + rng.nextInt(5));
-						TomlValue prevFrom = CstNavigator.valueAt(beforeTree, from);
-						TomlValue prevTo = CstNavigator.valueAt(beforeTree, to);
+						TomlValue prevFrom = beforeTree.get(from);
+						TomlValue prevTo = beforeTree.get(to);
 						doc.rename(from, to);
 						if (!from.equals(to)) {
 							TomlValue.Table afterTree = doc.tree();
-							if (CstNavigator.valueAt(afterTree, from) != null) {
+							if (afterTree.get(from) != null) {
 								throw new AssertionError("INV-2 rename left source present: " + from + " -> " + to);
 							}
 							TomlValue expectedTo = prevTo != null ? prevTo : prevFrom;
-							if (!expectedTo.equals(CstNavigator.valueAt(afterTree, to))) {
+							if (!expectedTo.equals(afterTree.get(to))) {
 								throw new AssertionError("INV-2 rename destination mismatch: " + from + " -> " + to);
 							}
 						}
@@ -172,12 +172,12 @@ public final class FuzzMain {
 					case 6 -> { // arrayInsert (scalars and tables, including [[array-of-tables]]) + INV-2
 						if (arrayPaths.isEmpty()) continue;
 						ConfigPath p = arrayPaths.get(rng.nextInt(arrayPaths.size()));
-						TomlValue.Array arr = (TomlValue.Array) CstNavigator.valueAt(beforeTree, p);
+						TomlValue.Array arr = (TomlValue.Array) beforeTree.get(p);
 						if (arr == null) continue;
 						int idx = rng.nextInt(arr.size() + 1);
 						TomlValue elem = rng.nextBoolean() ? TomlValue.table().put("k", randomScalar(rng)) : randomScalar(rng);
 						doc.arrayInsert(p, idx, elem);
-						TomlValue.Array afterArr = (TomlValue.Array) CstNavigator.valueAt(doc.tree(), p);
+						TomlValue.Array afterArr = (TomlValue.Array) doc.tree().get(p);
 						if (afterArr == null || afterArr.size() != arr.size() + 1 || !elem.equals(afterArr.get(idx))) {
 							throw new AssertionError("INV-2 arrayInsert mismatch at " + p + "[" + idx + "]");
 						}
@@ -185,11 +185,11 @@ public final class FuzzMain {
 					case 7 -> { // arrayRemove + INV-2
 						if (arrayPaths.isEmpty()) continue;
 						ConfigPath p = arrayPaths.get(rng.nextInt(arrayPaths.size()));
-						TomlValue.Array arr = (TomlValue.Array) CstNavigator.valueAt(beforeTree, p);
+						TomlValue.Array arr = (TomlValue.Array) beforeTree.get(p);
 						if (arr == null || arr.isEmpty()) continue;
 						int idx = rng.nextInt(arr.size());
 						doc.arrayRemove(p, idx);
-						TomlValue.Array afterArr = (TomlValue.Array) CstNavigator.valueAt(doc.tree(), p);
+						TomlValue.Array afterArr = (TomlValue.Array) doc.tree().get(p);
 						if (afterArr == null || afterArr.size() != arr.size() - 1) {
 							throw new AssertionError("INV-2 arrayRemove size mismatch at " + p);
 						}
