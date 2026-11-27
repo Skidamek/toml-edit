@@ -20,7 +20,7 @@ repositories {
 }
 
 dependencies {
-    implementation("pl.skidam:toml-edit:0.1.0")
+    implementation("pl.skidam:toml-edit:0.2.0")
 }
 ```
 
@@ -86,8 +86,8 @@ byte[] updated = doc.text();
 - `TomlEdit.parse(byte[])` — returns `ParseResult` (`Document` or positioned `ParseError`).
 - `TomlEdit.canonical(TomlValue.Table)` / `TomlEdit.canonical(TomlValue.Table, Comments)` — generates fresh canonical TOML with optional banner and per-path comments at any nesting depth.
 - `TomlValue` — sealed value tree with factory methods (`table`, `array`, `str`, `integer`, `floating`, `bool`, `offsetDateTime`, `localDateTime`, `localDate`, `localTime`).
-- `TableReader` — strict, reflection-free typed reader (`string`, `bool`, `intVal`, `longVal`, `doubleVal`, `enumVal`, temporals, `stringList`, `stringSet`, `longList`, `table`, `tableList`) with path-aware `TomlValidationException` errors and recursive `unknownKeys()` tracking.
-- `TomlSchema` — declarative defaults and comments for fresh canonical generation (`canonical()`) and lossless convergence (`ensureDefaults(...)`, `apply(...)`), including scoped sub-schemas for dynamic tables.
+- `TableReader` — strict, reflection-free typed reader (`string`, `bool`, `intVal`, `longVal`, `doubleVal`, `enumVal`, temporals, `stringList`, `stringSet`, `longList`, `table`, `tableList`, `tableMap`, `tableMapOrEmpty`) with path-aware `TomlValidationException` errors and recursive `unknownKeys()` tracking.
+- `TomlSchema` — declarative defaults and comments for fresh canonical generation (`canonical()`) and lossless convergence (`ensureDefaults(...)`, `apply(...)`), including `dynamicTable(...)` support for dynamic map-of-tables sections.
 - `Document` — atomic mutations (rolling back cleanly on `TomlEditException`), supporting regular arrays and `[[array-of-tables]]`:
   - `text()`, `tree()`
   - `set(ConfigPath, TomlValue)`
@@ -102,7 +102,7 @@ byte[] updated = doc.text();
 ```sh
 ./gradlew check javadoc        # toml-test v1.1.0, property tests, README checks, 5k fuzz smoke, strict Javadoc
 ./gradlew fuzz -Piters=50000   # extended mutation + edit-sequence fuzz
-./gradlew publishToMavenLocal  # install pl.skidam:toml-edit:0.1.0 locally
+./gradlew publishToMavenLocal  # install pl.skidam:toml-edit:0.2.0 locally
 ```
 
 ## License

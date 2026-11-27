@@ -650,6 +650,35 @@ public final class TableReader {
 		return table(key).orElseGet(() -> new TableReader(TomlValue.table(), pathOf(key)));
 	}
 
+	/**
+	 * Reads an optional table at {@code key} whose entries are all child tables, preserving declaration order.
+	 * Every child table participates in {@link #unknownKeys()}.
+	 *
+	 * @param key member key
+	 * @return optional ordered map from child key to child {@link TableReader}
+	 */
+	public Optional<Map<String, TableReader>> tableMap(String key) {
+		Optional<TableReader> parentOpt = table(key);
+		if (parentOpt.isEmpty()) return Optional.empty();
+		TableReader parent = parentOpt.get();
+		LinkedHashMap<String, TableReader> entries = new LinkedHashMap<>();
+		for (String childKey : parent.keys()) {
+			entries.put(childKey, parent.table(childKey).orElseThrow());
+		}
+		return Optional.of(Collections.unmodifiableMap(entries));
+	}
+
+	/**
+	 * Reads a table-of-tables at {@code key}, returning an empty map if absent.
+	 * Still throws {@link TomlValidationException} if {@code key} or any entry inside it is not a table.
+	 *
+	 * @param key member key
+	 * @return ordered map from child key to child {@link TableReader}
+	 */
+	public Map<String, TableReader> tableMapOrEmpty(String key) {
+		return tableMap(key).orElse(Map.of());
+	}
+
 	// ------------------------------------------------------------------ internals & error formatting
 
 	private <T extends TomlValue> Optional<T> read(String key, Class<T> type, String expected) {

@@ -9,6 +9,7 @@ import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 
@@ -240,5 +241,78 @@ final class TableReaderAndSchemaTest {
 		assertThrows(TomlValidationException.class, () -> r.requireDouble("rate", 2.0, 5.0));
 		assertThrows(TomlValidationException.class, () -> r.requireDouble("bad", 0.0, 5.0));
 		assertThrows(TomlValidationException.class, () -> r.requireDouble("missing", 0.0, 5.0));
+	}
+
+	@Test
+	void tableMapPreservesDeclarationOrderTracksUnknownKeysAndRejectsNonTables() {
+		String src = """
+				[groups.z]
+				selection = "REQUIRED"
+				extra-z = 1
+
+				[groups.a]
+				selection = "OPTIONAL"
+				""";
+		TableReader root = TableReader.of(TomlEdit.parse(src.getBytes(StandardCharsets.UTF_8)).document().tree());
+		Map<String, TableReader> groups = root.tableMapOrEmpty("groups");
+		assertEquals(List.of("z", "a"), List.copyOf(groups.keySet()));
+		assertEquals("REQUIRED", groups.get("z").requireString("selection"));
+		assertEquals("OPTIONAL", groups.get("a").requireString("selection"));
+		assertEquals(List.of(ConfigPath.of("groups", "z", "extra-z")), root.unknownKeys());
+		assertTrue(root.tableMap("missing").isEmpty());
+
+		String invalid = """
+				[groups]
+				bad = "not-a-table"
+				""";
+		TableReader badRoot = TableReader.of(TomlEdit.parse(invalid.getBytes(StandardCharsets.UTF_8)).document().tree());
+		TomlValidationException err = assertThrows(TomlValidationException.class, () -> badRoot.tableMap("groups"));
+		assertEquals(ConfigPath.of("groups", "bad"), err.path());
+	}
+
+	@Test
+	void dynamicTableReconcilesAddsSparselyDeletesAndRollsBackAtomically() {
+		TomlSchema groupSchema = TomlSchema.builder()
+				.field(ConfigPath.of("selection"), TomlValue.str("OPTIONAL"), "player selection policy")
+				.build();
+		TomlSchema schema = TomlSchema.builder()
+				.field(ConfigPath.of("enabled"), TomlValue.bool(true))
+				.dynamicTable(ConfigPath.of("groups"), groupSchema)
+				.build();
+
+		String src = "# header\r\nenabled = true\r\n\r\n[groups.main]\r\nselection = \"REQUIRED\" # keep\r\ncustom-note = \"stay\"\r\n\r\n[groups.legacy]\r\nselection = \"OPTIONAL\"\r\n";
+		Document doc = TomlEdit.parse(src.getBytes(StandardCharsets.UTF_8)).document();
+
+		TomlValue.Table model = TomlValue.table()
+				.put("enabled", TomlValue.bool(true))
+				.put("groups", TomlValue.table()
+						.put("main", TomlValue.table().put("description", TomlValue.str("Core pack")).put("selection", TomlValue.str("REQUIRED")))
+						.put("shaders", TomlValue.table().put("selection", TomlValue.str("RECOMMENDED"))));
+
+		schema.apply(doc, model, ReconcilePolicy.INSERT_ONLY);
+		String afterInsertOnly = new String(doc.text(), StandardCharsets.UTF_8);
+		assertTrue(afterInsertOnly.contains("[groups.shaders]\r\n# player selection policy\r\nselection = \"RECOMMENDED\""), afterInsertOnly);
+		assertTrue(afterInsertOnly.contains("description = \"Core pack\""), afterInsertOnly);
+		assertTrue(afterInsertOnly.contains("custom-note = \"stay\""), afterInsertOnly);
+		assertTrue(afterInsertOnly.contains("[groups.legacy]"), afterInsertOnly);
+
+		schema.apply(doc, model, ReconcilePolicy.SYNC);
+		String afterSync = new String(doc.text(), StandardCharsets.UTF_8);
+		assertTrue(afterSync.contains("# header\r\n"), afterSync);
+		assertTrue(afterSync.contains("selection = \"REQUIRED\" # keep\r\n"), afterSync);
+		assertTrue(afterSync.contains("[groups.shaders]"), afterSync);
+		assertFalse(afterSync.contains("[groups.legacy]"), afterSync);
+		assertTrue(afterSync.contains("custom-note = \"stay\""), afterSync);
+
+		// Canonical generation attaches entrySchema comments to declared keys without bloating absent ones.
+		String canonical = new String(schema.canonical(model), StandardCharsets.UTF_8);
+		assertTrue(canonical.contains("# player selection policy\nselection = \"REQUIRED\""), canonical);
+		assertTrue(canonical.contains("# player selection policy\nselection = \"RECOMMENDED\""), canonical);
+
+		// Atomicity rollback if a dynamic table target conflicts with a scalar.
+		byte[] beforeFail = doc.text();
+		TomlValue.Table badModel = TomlValue.table().put("enabled", TomlValue.bool(false)).put("groups", TomlValue.str("broken"));
+		assertThrows(TomlEditException.class, () -> schema.apply(doc, badModel, ReconcilePolicy.SYNC));
+		assertArrayEquals(beforeFail, doc.text());
 	}
 }
