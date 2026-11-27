@@ -1,9 +1,11 @@
 package pl.skidam.tomledit;
 
-/** Thrown on invalid API arguments or paths during document editing or canonical serialization. */
-public final class TomlEditException extends RuntimeException {
+/**
+ * Thrown on invalid API arguments or paths during document editing or canonical serialization.
+ * Extends {@link TomlException} so callers can catch editing and validation failures together.
+ */
+public final class TomlEditException extends TomlException {
 	private static final long serialVersionUID = 1L;
-	private final transient ConfigPath path;
 
 	/**
 	 * Creates an exception without an associated path.
@@ -11,7 +13,7 @@ public final class TomlEditException extends RuntimeException {
 	 * @param message detail message
 	 */
 	public TomlEditException(String message) {
-		this(message, null, null);
+		super(message, null, null);
 	}
 
 	/**
@@ -21,7 +23,7 @@ public final class TomlEditException extends RuntimeException {
 	 * @param path offending config path, or {@code null}
 	 */
 	public TomlEditException(String message, ConfigPath path) {
-		this(message, path, null);
+		super(message, path, null);
 	}
 
 	/**
@@ -32,16 +34,6 @@ public final class TomlEditException extends RuntimeException {
 	 * @param cause underlying cause, or {@code null}
 	 */
 	public TomlEditException(String message, ConfigPath path, Throwable cause) {
-		super(message, cause);
-		this.path = path;
-	}
-
-	/**
-	 * Returns the offending path, or {@code null} when the error is not path-specific.
-	 *
-	 * @return offending {@link ConfigPath}, or {@code null}
-	 */
-	public ConfigPath path() {
-		return path;
+		super(message, path, cause);
 	}
 }

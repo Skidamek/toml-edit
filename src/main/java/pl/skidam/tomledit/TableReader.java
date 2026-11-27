@@ -22,7 +22,13 @@ import java.util.function.BiFunction;
  * <p>Every key read through this reader is marked as consumed. Calling {@link #unknownKeys()}
  * returns the {@link ConfigPath} of every unconsumed key in this table and in any child
  * {@link TableReader}s obtained via {@link #table(String)}, {@link #tableOrEmpty(String)},
- * {@link #tableList(String)}, or {@link #tableListOrEmpty(String)}.
+ * {@link #tableList(String)}, {@link #tableListOrEmpty(String)}, {@link #tableMap(String)}, or
+ * {@link #tableMapOrEmpty(String)}.
+ *
+ * <p>{@link #raw(String)} and {@link #consume(String)} mark a key known without opening a child
+ * reader. When that key holds a table or array, its whole subtree is treated as known and is not
+ * reported by {@link #unknownKeys()}; use the typed child accessors when nested unknown-key tracking
+ * matters.
  *
  * <p>Type mismatches, integer range overflows, invalid enum names, and missing required keys throw
  * {@link TomlValidationException} carrying the exact {@link ConfigPath}. Not thread-safe.
@@ -101,7 +107,8 @@ public final class TableReader {
 	}
 
 	/**
-	 * Marks {@code key} as consumed without reading its value.
+	 * Marks {@code key} as consumed without reading its value. If the value is a table or array, the
+	 * whole subtree is treated as known and is not reported by {@link #unknownKeys()}.
 	 *
 	 * @param key member key
 	 */
@@ -111,7 +118,9 @@ public final class TableReader {
 	}
 
 	/**
-	 * Returns the raw {@link TomlValue} at {@code key} (or {@code null} if absent) and marks {@code key} consumed.
+	 * Returns the raw {@link TomlValue} at {@code key} (or {@code null} if absent) and marks {@code key}
+	 * consumed. If the value is a table or array, the whole subtree is treated as known and is not
+	 * reported by {@link #unknownKeys()}.
 	 *
 	 * @param key member key
 	 * @return raw value or {@code null}
@@ -124,6 +133,7 @@ public final class TableReader {
 
 	/**
 	 * Recursively collects all unconsumed keys in this table and all child readers opened from it.
+	 * Subtrees consumed through {@link #raw(String)} or {@link #consume(String)} are skipped.
 	 *
 	 * @return immutable list of unknown key paths in document order
 	 */
@@ -258,6 +268,7 @@ public final class TableReader {
 	 * @return validated integer value or {@code defaultValue}
 	 */
 	public int intVal(String key, int defaultValue, int min, int max) {
+		requireRange(min, max);
 		Optional<Integer> val = intVal(key);
 		if (val.isEmpty()) return defaultValue;
 		int n = val.get();
@@ -286,6 +297,7 @@ public final class TableReader {
 	 * @return validated integer value
 	 */
 	public int requireInt(String key, int min, int max) {
+		requireRange(min, max);
 		int n = requireInt(key);
 		if (n < min || n > max) {
 			throw new TomlValidationException(pathOf(key), "expected integer in [" + min + ", " + max + "], got " + n);
@@ -326,6 +338,7 @@ public final class TableReader {
 	 * @return validated long value or {@code defaultValue}
 	 */
 	public long longVal(String key, long defaultValue, long min, long max) {
+		requireRange(min, max);
 		Optional<Long> val = longVal(key);
 		if (val.isEmpty()) return defaultValue;
 		long n = val.get();
@@ -354,6 +367,7 @@ public final class TableReader {
 	 * @return validated long value
 	 */
 	public long requireLong(String key, long min, long max) {
+		requireRange(min, max);
 		long n = requireLong(key);
 		if (n < min || n > max) {
 			throw new TomlValidationException(pathOf(key), "expected integer in [" + min + ", " + max + "], got " + n);
@@ -395,6 +409,7 @@ public final class TableReader {
 	 * @return validated double value or {@code defaultValue}
 	 */
 	public double doubleVal(String key, double defaultValue, double min, double max) {
+		requireRange(min, max);
 		Optional<Double> val = doubleVal(key);
 		if (val.isEmpty()) return defaultValue;
 		double d = val.get();
@@ -423,6 +438,7 @@ public final class TableReader {
 	 * @return validated double value
 	 */
 	public double requireDouble(String key, double min, double max) {
+		requireRange(min, max);
 		double d = requireDouble(key);
 		if (Double.isNaN(d) || d < min || d > max) {
 			throw new TomlValidationException(pathOf(key), "expected float in [" + min + ", " + max + "], got " + d);
@@ -473,7 +489,7 @@ public final class TableReader {
 		return enumVal(key, enumType).orElseThrow(() -> missingError(key, enumType.getSimpleName()));
 	}
 
-	private <E extends Enum<E>> E parseEnum(String key, String text, Class<E> enumType) {
+	private <E extends Enum<E>> E parseEnum(ConfigPath path, String text, Class<E> enumType) {
 		E[] constants = enumType.getEnumConstants();
 		for (E c : constants) {
 			if (c.name().equals(text)) return c;
@@ -488,7 +504,11 @@ public final class TableReader {
 			allowed.append(constants[i].name());
 		}
 		allowed.append(']');
-		throw new TomlValidationException(pathOf(key), "expected one of " + allowed + ", got \"" + text + "\"");
+		throw new TomlValidationException(path, "expected one of " + allowed + ", got \"" + text + "\"");
+	}
+
+	private <E extends Enum<E>> E parseEnum(String key, String text, Class<E> enumType) {
+		return parseEnum(pathOf(key), text, enumType);
 	}
 
 	// ------------------------------------------------------------------ temporals
@@ -558,6 +578,16 @@ public final class TableReader {
 	}
 
 	/**
+	 * Reads a required array of strings at {@code key}. Every element must be a string.
+	 *
+	 * @param key member key
+	 * @return mutable list of strings
+	 */
+	public List<String> requireStringList(String key) {
+		return stringList(key).orElseThrow(() -> missingError(key, "array of strings"));
+	}
+
+	/**
 	 * Reads an optional array of strings as an insertion-ordered {@link LinkedHashSet}.
 	 *
 	 * @param key member key
@@ -581,6 +611,36 @@ public final class TableReader {
 	}
 
 	/**
+	 * Reads an optional array of 32-bit integers at {@code key}. Throws if any element is not an
+	 * integer or overflows {@code int}.
+	 *
+	 * @param key member key
+	 * @return optional mutable list of integers
+	 */
+	public Optional<List<Integer>> intList(String key) {
+		return readArray(key, "array of integers", TomlValue.Int.class, "integer", (n, p) -> {
+			long v = n.value();
+			if (v < Integer.MIN_VALUE || v > Integer.MAX_VALUE) {
+				throw new TomlValidationException(p, "integer out of 32-bit range: " + v);
+			}
+			return (int) v;
+		});
+	}
+
+	/**
+	 * Reads an array of 32-bit integers at {@code key}, returning a copy of {@code defaultValue} if
+	 * absent.
+	 *
+	 * @param key member key
+	 * @param defaultValue fallback list when absent
+	 * @return mutable list of integers
+	 */
+	public List<Integer> intList(String key, List<Integer> defaultValue) {
+		Objects.requireNonNull(defaultValue, "defaultValue");
+		return intList(key).orElseGet(() -> new ArrayList<>(defaultValue));
+	}
+
+	/**
 	 * Reads an optional array of 64-bit integers at {@code key}. Every element must be an integer.
 	 *
 	 * @param key member key
@@ -588,6 +648,59 @@ public final class TableReader {
 	 */
 	public Optional<List<Long>> longList(String key) {
 		return readArray(key, "array of integers", TomlValue.Int.class, "integer", (n, p) -> n.value());
+	}
+
+	/**
+	 * Reads an array of 64-bit integers at {@code key}, returning a copy of {@code defaultValue} if
+	 * absent.
+	 *
+	 * @param key member key
+	 * @param defaultValue fallback list when absent
+	 * @return mutable list of longs
+	 */
+	public List<Long> longList(String key, List<Long> defaultValue) {
+		Objects.requireNonNull(defaultValue, "defaultValue");
+		return longList(key).orElseGet(() -> new ArrayList<>(defaultValue));
+	}
+
+	/**
+	 * Reads a required array of 64-bit integers at {@code key}. Every element must be an integer.
+	 *
+	 * @param key member key
+	 * @return mutable list of longs
+	 */
+	public List<Long> requireLongList(String key) {
+		return longList(key).orElseThrow(() -> missingError(key, "array of integers"));
+	}
+
+	/**
+	 * Reads an optional array of enum constants at {@code key}. Uses the same matching rules as
+	 * {@link #enumVal(String, Class)}.
+	 *
+	 * @param <E> enum type
+	 * @param key member key
+	 * @param enumType target enum class
+	 * @return optional mutable list of enum constants
+	 */
+	public <E extends Enum<E>> Optional<List<E>> enumList(String key, Class<E> enumType) {
+		Objects.requireNonNull(enumType, "enumType");
+		return readArray(key, "array of " + enumType.getSimpleName(), TomlValue.Str.class, "string",
+				(s, p) -> parseEnum(p, s.value(), enumType));
+	}
+
+	/**
+	 * Reads an array of enum constants at {@code key}, returning a copy of {@code defaultValue} if
+	 * absent.
+	 *
+	 * @param <E> enum type
+	 * @param key member key
+	 * @param enumType target enum class
+	 * @param defaultValue fallback list when absent
+	 * @return mutable list of enum constants
+	 */
+	public <E extends Enum<E>> List<E> enumList(String key, Class<E> enumType, List<E> defaultValue) {
+		Objects.requireNonNull(defaultValue, "defaultValue");
+		return enumList(key, enumType).orElseGet(() -> new ArrayList<>(defaultValue));
 	}
 
 	/**
@@ -618,6 +731,16 @@ public final class TableReader {
 		return tableList(key).orElse(List.of());
 	}
 
+	/**
+	 * Reads a required array of tables at {@code key}.
+	 *
+	 * @param key member key
+	 * @return immutable list of child {@link TableReader}s
+	 */
+	public List<TableReader> requireTableList(String key) {
+		return tableList(key).orElseThrow(() -> missingError(key, "array of tables"));
+	}
+
 	// ------------------------------------------------------------------ nested tables
 
 	/**
@@ -640,6 +763,16 @@ public final class TableReader {
 	}
 
 	/**
+	 * Reads a required nested table as a child {@link TableReader}.
+	 *
+	 * @param key member key
+	 * @return child {@link TableReader}
+	 */
+	public TableReader requireTable(String key) {
+		return table(key).orElseThrow(() -> missingError(key, "table"));
+	}
+
+	/**
 	 * Reads a nested table at {@code key}, or returns an empty reader at {@code pathOf(key)} if absent.
 	 * Still throws {@link TomlValidationException} if {@code key} is present with a non-table value.
 	 *
@@ -652,7 +785,8 @@ public final class TableReader {
 
 	/**
 	 * Reads an optional table at {@code key} whose entries are all child tables, preserving declaration order.
-	 * Every child table participates in {@link #unknownKeys()}.
+	 * Every child table participates in {@link #unknownKeys()}. This is the {@code [groups.<id>]} shape;
+	 * for {@code [[groups]]} arrays of tables use {@link #tableList(String)}.
 	 *
 	 * @param key member key
 	 * @return optional ordered map from child key to child {@link TableReader}
@@ -663,14 +797,16 @@ public final class TableReader {
 		TableReader parent = parentOpt.get();
 		LinkedHashMap<String, TableReader> entries = new LinkedHashMap<>();
 		for (String childKey : parent.keys()) {
-			entries.put(childKey, parent.table(childKey).orElseThrow());
+			entries.put(childKey, parent.requireTable(childKey));
 		}
 		return Optional.of(Collections.unmodifiableMap(entries));
 	}
 
 	/**
-	 * Reads a table-of-tables at {@code key}, returning an empty map if absent.
-	 * Still throws {@link TomlValidationException} if {@code key} or any entry inside it is not a table.
+	 * Reads a map of child tables at {@code key}, returning an empty map if absent. This is the
+	 * {@code [groups.<id>]} shape; {@code [[groups]]} arrays of tables are read with
+	 * {@link #tableList(String)} and are rejected here. Still throws {@link TomlValidationException}
+	 * if {@code key} or any entry inside it is not a table.
 	 *
 	 * @param key member key
 	 * @return ordered map from child key to child {@link TableReader}
@@ -679,7 +815,27 @@ public final class TableReader {
 		return tableMap(key).orElse(Map.of());
 	}
 
+	/**
+	 * Reads a required map of child tables at {@code key}.
+	 *
+	 * @param key member key
+	 * @return ordered map from child key to child {@link TableReader}
+	 */
+	public Map<String, TableReader> requireTableMap(String key) {
+		return tableMap(key).orElseThrow(() -> missingError(key, "table"));
+	}
+
 	// ------------------------------------------------------------------ internals & error formatting
+
+	private static void requireRange(long min, long max) {
+		if (min > max) throw new IllegalArgumentException("min (" + min + ") must not exceed max (" + max + ")");
+	}
+
+	private static void requireRange(double min, double max) {
+		if (Double.isNaN(min) || Double.isNaN(max) || min > max) {
+			throw new IllegalArgumentException("invalid bounds [" + min + ", " + max + "]");
+		}
+	}
 
 	private <T extends TomlValue> Optional<T> read(String key, Class<T> type, String expected) {
 		TomlValue v = raw(key);
