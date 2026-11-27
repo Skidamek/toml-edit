@@ -47,9 +47,41 @@ final class CstNavigator {
 		void setValue(Cst.Val val);
 	}
 
-	record RootTarget() implements Target {}
+	static final class RootTarget implements Target {
+		static final RootTarget INSTANCE = new RootTarget();
 
-	record EntryTarget(List<Cst.Item> ownerItems, Cst.Entry entry, Cst.Section ownerSection, ConfigPath fullPath) implements ValueTarget {
+		private RootTarget() {}
+	}
+
+	static final class EntryTarget implements ValueTarget {
+		final List<Cst.Item> ownerItems;
+		final Cst.Entry entry;
+		final Cst.Section ownerSection;
+		final ConfigPath fullPath;
+
+		EntryTarget(List<Cst.Item> ownerItems, Cst.Entry entry, Cst.Section ownerSection, ConfigPath fullPath) {
+			this.ownerItems = ownerItems;
+			this.entry = entry;
+			this.ownerSection = ownerSection;
+			this.fullPath = fullPath;
+		}
+
+		List<Cst.Item> ownerItems() {
+			return ownerItems;
+		}
+
+		Cst.Entry entry() {
+			return entry;
+		}
+
+		Cst.Section ownerSection() {
+			return ownerSection;
+		}
+
+		ConfigPath fullPath() {
+			return fullPath;
+		}
+
 		@Override
 		public Cst.Val value() {
 			return entry.value;
@@ -61,7 +93,29 @@ final class CstNavigator {
 		}
 	}
 
-	record InlineEntryTarget(Cst.InlineTable ownerTable, Cst.InlineEntry entry, ConfigPath fullPath) implements ValueTarget {
+	static final class InlineEntryTarget implements ValueTarget {
+		final Cst.InlineTable ownerTable;
+		final Cst.InlineEntry entry;
+		final ConfigPath fullPath;
+
+		InlineEntryTarget(Cst.InlineTable ownerTable, Cst.InlineEntry entry, ConfigPath fullPath) {
+			this.ownerTable = ownerTable;
+			this.entry = entry;
+			this.fullPath = fullPath;
+		}
+
+		Cst.InlineTable ownerTable() {
+			return ownerTable;
+		}
+
+		Cst.InlineEntry entry() {
+			return entry;
+		}
+
+		ConfigPath fullPath() {
+			return fullPath;
+		}
+
 		@Override
 		public Cst.Val value() {
 			return entry.value;
@@ -73,7 +127,35 @@ final class CstNavigator {
 		}
 	}
 
-	record ArrayElemTarget(Cst.Arr ownerArray, int index, Cst.ArrayItem item, ConfigPath fullPath) implements ValueTarget {
+	static final class ArrayElemTarget implements ValueTarget {
+		final Cst.Arr ownerArray;
+		final int index;
+		final Cst.ArrayItem item;
+		final ConfigPath fullPath;
+
+		ArrayElemTarget(Cst.Arr ownerArray, int index, Cst.ArrayItem item, ConfigPath fullPath) {
+			this.ownerArray = ownerArray;
+			this.index = index;
+			this.item = item;
+			this.fullPath = fullPath;
+		}
+
+		Cst.Arr ownerArray() {
+			return ownerArray;
+		}
+
+		int index() {
+			return index;
+		}
+
+		Cst.ArrayItem item() {
+			return item;
+		}
+
+		ConfigPath fullPath() {
+			return fullPath;
+		}
+
 		@Override
 		public Cst.Val value() {
 			return item.value;
@@ -85,9 +167,41 @@ final class CstNavigator {
 		}
 	}
 
-	record SectionTarget(Cst.Section section, ConfigPath sectionPath) implements Target {}
+	static final class SectionTarget implements Target {
+		final Cst.Section section;
+		final ConfigPath sectionPath;
 
-	record ArrayOfTablesTarget(List<Cst.Section> sections, ConfigPath path) implements Target {}
+		SectionTarget(Cst.Section section, ConfigPath sectionPath) {
+			this.section = section;
+			this.sectionPath = sectionPath;
+		}
+
+		Cst.Section section() {
+			return section;
+		}
+
+		ConfigPath sectionPath() {
+			return sectionPath;
+		}
+	}
+
+	static final class ArrayOfTablesTarget implements Target {
+		final List<Cst.Section> sections;
+		final ConfigPath path;
+
+		ArrayOfTablesTarget(List<Cst.Section> sections, ConfigPath path) {
+			this.sections = sections;
+			this.path = path;
+		}
+
+		List<Cst.Section> sections() {
+			return sections;
+		}
+
+		ConfigPath path() {
+			return path;
+		}
+	}
 
 	/**
 	 * An implicit table created either as a super-table of {@code [section]} headers (where
@@ -95,16 +209,80 @@ final class CstNavigator {
 	 * dotted keys inside an existing item list (where new entries must also be dotted keys in
 	 * {@code dottedOwnerItems} to avoid TOML's REDEFINED_TABLE rule).
 	 */
-	record VirtualTableTarget(ConfigPath path, List<Cst.Item> dottedOwnerItems, ConfigPath dottedOwnerBase) implements Target {}
+	static final class VirtualTableTarget implements Target {
+		final ConfigPath path;
+		final List<Cst.Item> dottedOwnerItems;
+		final ConfigPath dottedOwnerBase;
+
+		VirtualTableTarget(ConfigPath path, List<Cst.Item> dottedOwnerItems, ConfigPath dottedOwnerBase) {
+			this.path = path;
+			this.dottedOwnerItems = dottedOwnerItems;
+			this.dottedOwnerBase = dottedOwnerBase;
+		}
+
+		ConfigPath path() {
+			return path;
+		}
+
+		List<Cst.Item> dottedOwnerItems() {
+			return dottedOwnerItems;
+		}
+
+		ConfigPath dottedOwnerBase() {
+			return dottedOwnerBase;
+		}
+	}
 
 	/** An implicit table created by dotted keys inside an inline table (e.g. {@code b} in {@code { b.c = 1 }}). */
-	record VirtualInlineTableTarget(Cst.InlineTable ownerTable, ConfigPath fullPath, List<String> prefixKeys) implements Target {}
+	static final class VirtualInlineTableTarget implements Target {
+		final Cst.InlineTable ownerTable;
+		final ConfigPath fullPath;
+		final List<String> prefixKeys;
+
+		VirtualInlineTableTarget(Cst.InlineTable ownerTable, ConfigPath fullPath, List<String> prefixKeys) {
+			this.ownerTable = ownerTable;
+			this.fullPath = fullPath;
+			this.prefixKeys = prefixKeys;
+		}
+
+		Cst.InlineTable ownerTable() {
+			return ownerTable;
+		}
+
+		ConfigPath fullPath() {
+			return fullPath;
+		}
+
+		List<String> prefixKeys() {
+			return prefixKeys;
+		}
+	}
 
 	/** Forward and reverse index of all {@code [table]} and {@code [[array-table]]} sections in a document. */
-	record SectionIndex(
-			Map<ConfigPath, Cst.Section> byPath,
-			IdentityHashMap<Cst.Section, ConfigPath> pathOf,
-			Map<ConfigPath, List<Cst.Section>> aotByPath) {
+	static final class SectionIndex {
+		final Map<ConfigPath, Cst.Section> byPath;
+		final IdentityHashMap<Cst.Section, ConfigPath> pathOf;
+		final Map<ConfigPath, List<Cst.Section>> aotByPath;
+
+		SectionIndex(Map<ConfigPath, Cst.Section> byPath, IdentityHashMap<Cst.Section, ConfigPath> pathOf,
+				Map<ConfigPath, List<Cst.Section>> aotByPath) {
+			this.byPath = byPath;
+			this.pathOf = pathOf;
+			this.aotByPath = aotByPath;
+		}
+
+		Map<ConfigPath, Cst.Section> byPath() {
+			return byPath;
+		}
+
+		IdentityHashMap<Cst.Section, ConfigPath> pathOf() {
+			return pathOf;
+		}
+
+		Map<ConfigPath, List<Cst.Section>> aotByPath() {
+			return aotByPath;
+		}
+
 		static SectionIndex of(Cst.Doc doc) {
 			if (doc.sectionIndex != null) return doc.sectionIndex;
 			Map<ConfigPath, Cst.Section> byPath = new LinkedHashMap<>();
@@ -142,7 +320,7 @@ final class CstNavigator {
 
 	/** Resolves {@code path} in {@code doc}, or returns {@code null} when absent. */
 	static Target resolve(Cst.Doc doc, ConfigPath path) {
-		if (path.isRoot()) return new RootTarget();
+		if (path.isRoot()) return RootTarget.INSTANCE;
 
 		List<ConfigPath.Segment> segs = path.segments();
 

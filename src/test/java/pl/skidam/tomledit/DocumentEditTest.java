@@ -600,4 +600,36 @@ class DocumentEditTest {
 		assertTrue(out.contains("  \"inserted-mid\",\n"));
 		assertEquals(1501, doc.tree().getArray("items").orElseThrow().size());
 	}
+
+	@Test
+	void arrayBoundsThrowWithPathErrorRollsBackAtomicAndSurrogateOffsetHandlesCrAndSupplementaryChars() {
+		Document doc = TomlEdit.parse("arr = [1, 2]\nkeep = true\n").document();
+		TomlEditException insErr = assertThrows(TomlEditException.class,
+				() -> doc.arrayInsert(ConfigPath.of("arr"), 5, TomlValue.integer(3)));
+		assertEquals(ConfigPath.of("arr"), insErr.path());
+		TomlEditException remErr = assertThrows(TomlEditException.class,
+				() -> doc.arrayRemove(ConfigPath.of("arr"), 5));
+		assertEquals(ConfigPath.of("arr"), remErr.path());
+
+		byte[] beforeError = doc.text();
+		assertThrows(AssertionError.class, () -> doc.atomic(d -> {
+			d.set(ConfigPath.of("keep"), TomlValue.bool(false));
+			throw new AssertionError("boom");
+		}));
+		assertArrayEquals(beforeError, doc.text());
+		assertFidelity(doc);
+
+		ParseResult surrogate = TomlEdit.parse("a = \"\uD83D\uDE80\"\r\nb = 1\rc = \"\uD800\"\n");
+		assertFalse(surrogate.isOk());
+		assertEquals(ErrorKind.INVALID_UTF8, surrogate.error().kind());
+		assertEquals(3, surrogate.error().line());
+		assertEquals(6, surrogate.error().column());
+		assertEquals(23, surrogate.error().byteOffset());
+
+		ParseResult leadingLow = TomlEdit.parse("\uDC00");
+		assertFalse(leadingLow.isOk());
+		assertEquals(1, leadingLow.error().line());
+		assertEquals(1, leadingLow.error().column());
+		assertEquals(0, leadingLow.error().byteOffset());
+	}
 }

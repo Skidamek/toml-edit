@@ -161,8 +161,8 @@ public final class TomlSchema {
 				throw new TomlEditException("ancestor is not a table: " + prefix, prefix);
 			}
 			TomlValue.Table currentSub = currentVal instanceof TomlValue.Table table ? table : null;
-			ConvergencePlan plan = plan(currentSub, prefix, null, ReconcilePolicy.INSERT_ONLY);
-			DocumentEditor.materialize(doc.cst(), prefix, plan.additions(), plan.comments());
+			Planner plan = plan(currentSub, prefix, null, ReconcilePolicy.INSERT_ONLY);
+			DocumentEditor.materialize(doc.cst(), prefix, plan.additions, plan.comments.build());
 		});
 	}
 
@@ -195,107 +195,261 @@ public final class TomlSchema {
 		TomlTrees.validateForEdit(model, 0);
 		doc.atomicEdit(() -> {
 			TomlValue.Table before = Cst.toTable(doc.cst());
-			ConvergencePlan plan = plan(before, ConfigPath.root(), model, policy);
-			for (ConfigPath removal : plan.removals()) {
+			Planner plan = plan(before, ConfigPath.root(), model, policy);
+			for (ConfigPath removal : plan.removals) {
 				DocumentEditor.remove(doc.cst(), removal);
 			}
-			TomlValue.Table reconcileBase = plan.removals().isEmpty() ? before : Cst.toTable(doc.cst());
+			TomlValue.Table reconcileBase = plan.removals.isEmpty() ? before : Cst.toTable(doc.cst());
 			DocumentEditor.reconcile(doc.cst(), reconcileBase, model, policy);
-			DocumentEditor.materialize(doc.cst(), ConfigPath.root(), plan.additions(), plan.comments());
+			DocumentEditor.materialize(doc.cst(), ConfigPath.root(), plan.additions, plan.comments.build());
 		});
 	}
 
 	// ------------------------------------------------------------------ pure convergence planner
 
-	private record ConvergencePlan(List<ConfigPath> removals, TomlValue.Table additions, Comments comments) {}
-
-	private ConvergencePlan plan(TomlValue.Table currentDoc, ConfigPath prefix, TomlValue.Table model, ReconcilePolicy policy) {
-		List<ConfigPath> removals = new ArrayList<>();
-		TomlValue.Table additions = TomlValue.table();
-		Comments.Builder comments = Comments.builder();
-		planNode(root, currentDoc, model, prefix, policy, additions, comments, removals);
-		if (currentDoc == null && !prefix.isRoot() && root.comment() != null && !additions.isEmpty()) {
-			comments.put(prefix, root.comment());
-		}
-		return new ConvergencePlan(removals, additions, comments.build());
+	private Planner plan(TomlValue.Table currentDoc, ConfigPath prefix, TomlValue.Table model, ReconcilePolicy policy) {
+		Planner planner = new Planner(policy);
+		planner.plan(root, currentDoc, prefix, model);
+		return planner;
 	}
 
-	private void planNode(Node node, TomlValue.Table currentDoc, TomlValue.Table model, ConfigPath abs,
-			ReconcilePolicy policy, TomlValue.Table additions, Comments.Builder comments, List<ConfigPath> removals) {
-		for (Map.Entry<String, Node> entry : node.children().entrySet()) {
-			String key = entry.getKey();
-			Node child = entry.getValue();
-			ConfigPath childAbs = abs.appended(key);
-			TomlValue docVal = currentDoc == null ? null : currentDoc.get(key);
-			TomlValue modelVal = model == null ? null : model.get(key);
+	private static final class Planner {
+		private final ReconcilePolicy policy;
+		private final List<ConfigPath> removals = new ArrayList<>();
+		private final TomlValue.Table additions = TomlValue.table();
+		private final Comments.Builder comments = Comments.builder();
 
-			if (child.dynamic()) {
-				if (modelVal != null) {
-					planDynamic(child, key, docVal, modelVal, childAbs, policy, additions, comments, removals);
-				}
-				continue;
+		private Planner(ReconcilePolicy policy) {
+			this.policy = policy;
+		}
+
+		private void plan(Node root, TomlValue.Table currentDoc, ConfigPath prefix, TomlValue.Table model) {
+			planNode(root, currentDoc, model, prefix, additions);
+			if (currentDoc == null && !prefix.isRoot() && root.comment() != null && !additions.isEmpty()) {
+				comments.put(prefix, root.comment());
 			}
+		}
 
-			if (child.defaultValue() != null) {
-				if (docVal == null) {
-					TomlValue source = modelVal != null ? modelVal : child.defaultValue();
-					TomlValue base;
-					if (child.comment() != null) comments.put(childAbs, child.comment());
-					if (child.hasChildren() && source instanceof TomlValue.Table sourceTbl) {
-						TomlValue.Table baseTbl = TomlValue.table();
-						planDynamicEntryModelMembers(child, null, sourceTbl, childAbs, baseTbl, comments);
-						TomlValue.Table refined = TomlValue.table();
-						planNode(child, baseTbl, modelVal instanceof TomlValue.Table mt ? mt : null,
-								childAbs, policy, refined, comments, removals);
-						mergeInto(baseTbl, refined);
-						base = baseTbl;
+		private void planNode(Node node, TomlValue.Table currentDoc, TomlValue.Table model, ConfigPath abs,
+				TomlValue.Table additions) {
+			for (Map.Entry<String, Node> entry : node.children().entrySet()) {
+				String key = entry.getKey();
+				Node child = entry.getValue();
+				ConfigPath childAbs = abs.appended(key);
+				TomlValue docVal = currentDoc == null ? null : currentDoc.get(key);
+				TomlValue modelVal = model == null ? null : model.get(key);
+
+				if (child.dynamic()) {
+					if (modelVal != null) {
+						planDynamic(child, key, docVal, modelVal, childAbs, additions);
+					}
+					continue;
+				}
+
+				if (child.defaultValue() != null) {
+					if (docVal == null) {
+						TomlValue source = modelVal != null ? modelVal : child.defaultValue();
+						if (child.comment() != null) comments.put(childAbs, child.comment());
+						TomlValue base = (child.hasChildren() && source instanceof TomlValue.Table sourceTbl)
+								? planRefinedTableDefault(child, sourceTbl,
+										modelVal instanceof TomlValue.Table mt ? mt : null, childAbs)
+								: TomlTrees.deepCopy(source);
+						additions.put(key, base);
+					} else if (child.hasChildren()) {
+						if (!(docVal instanceof TomlValue.Table) && modelVal instanceof TomlValue.Table modelSub) {
+							removals.add(childAbs);
+							if (child.comment() != null) comments.put(childAbs, child.comment());
+							additions.put(key, planRefinedTableDefault(child, modelSub, modelSub, childAbs));
+						} else {
+							planChildrenIntoExisting(child, key, docVal, modelVal, childAbs, additions);
+						}
+					}
+					continue;
+				}
+
+				if (child.hasChildren()) {
+					if (docVal == null) {
+						TomlValue.Table childAdditions = TomlValue.table();
+						planNode(child, null, modelVal instanceof TomlValue.Table mt ? mt : null, childAbs, childAdditions);
+						if (!childAdditions.isEmpty()) {
+							if (child.comment() != null) comments.put(childAbs, child.comment());
+							additions.put(key, childAdditions);
+						}
+					} else if (!(docVal instanceof TomlValue.Table) && modelVal instanceof TomlValue.Table modelSub) {
+						TomlValue.Table childAdditions = TomlValue.table();
+						planNode(child, null, modelSub, childAbs, childAdditions);
+						if (!childAdditions.isEmpty()) {
+							removals.add(childAbs);
+							if (child.comment() != null) comments.put(childAbs, child.comment());
+							additions.put(key, childAdditions);
+						}
 					} else {
-						base = TomlTrees.deepCopy(source);
+						planChildrenIntoExisting(child, key, docVal, modelVal, childAbs, additions);
 					}
-					additions.put(key, base);
-				} else if (child.hasChildren()) {
-					planChildrenIntoExisting(child, key, docVal, modelVal, childAbs, policy, additions, comments, removals);
 				}
-				continue;
+			}
+		}
+
+		private TomlValue.Table planRefinedTableDefault(Node child, TomlValue.Table sourceTbl,
+				TomlValue.Table modelTbl, ConfigPath childAbs) {
+			TomlValue.Table baseTbl = TomlValue.table();
+			planDynamicEntryModelMembers(child, null, sourceTbl, childAbs, baseTbl);
+			TomlValue.Table refined = TomlValue.table();
+			if (modelTbl != null) {
+				// Model values take precedence; child fields fill only keys absent from the model.
+				planNode(child, baseTbl, modelTbl, childAbs, refined);
+				mergeInto(baseTbl, refined);
+			} else {
+				// No model: child field defaults refine/override keys from the parent's table default.
+				planNode(child, null, null, childAbs, refined);
+				mergeOverwrite(baseTbl, refined);
+			}
+			return baseTbl;
+		}
+
+		private void planChildrenIntoExisting(Node child, String key, TomlValue docVal, TomlValue modelVal,
+				ConfigPath childAbs, TomlValue.Table additions) {
+			TomlValue.Table modelSub = modelVal instanceof TomlValue.Table mt ? mt : null;
+			if (!(docVal instanceof TomlValue.Table docSub)) {
+				if (hasMaterializableDescendant(child, modelSub)) {
+					throw new TomlEditException("ancestor is not a table: " + childAbs, childAbs);
+				}
+				return;
+			}
+			TomlValue.Table childAdditions = TomlValue.table();
+			planNode(child, docSub, modelSub, childAbs, childAdditions);
+			if (!childAdditions.isEmpty()) {
+				additions.put(key, childAdditions);
+			}
+		}
+
+		private void planDynamic(Node node, String key, TomlValue docVal, TomlValue modelVal, ConfigPath abs,
+				TomlValue.Table additions) {
+			if (!(modelVal instanceof TomlValue.Table modelMap)) {
+				throw new TomlEditException("dynamic table model must be a table: " + abs, abs);
+			}
+			TomlValue.Table docMap;
+			if (docVal == null) {
+				docMap = null;
+			} else if (docVal instanceof TomlValue.Table table) {
+				docMap = table;
+			} else {
+				removals.add(abs);
+				docMap = null;
 			}
 
-			if (child.hasChildren()) {
-				if (docVal == null) {
-					TomlValue.Table childAdditions = TomlValue.table();
-					planNode(child, null, modelVal instanceof TomlValue.Table mt ? mt : null,
-							childAbs, policy, childAdditions, comments, removals);
-					if (!childAdditions.isEmpty()) {
-						if (child.comment() != null) comments.put(childAbs, child.comment());
-						additions.put(key, childAdditions);
+			if (policy == ReconcilePolicy.SYNC && docMap != null) {
+				for (String existingKey : docMap.members().keySet()) {
+					if (!modelMap.containsKey(existingKey)) {
+						removals.add(abs.appended(existingKey));
 					}
-				} else if (!(docVal instanceof TomlValue.Table) && modelVal instanceof TomlValue.Table modelSub) {
-					removals.add(childAbs);
-					TomlValue.Table childAdditions = TomlValue.table();
-					planNode(child, null, modelSub, childAbs, policy, childAdditions, comments, removals);
-					if (!childAdditions.isEmpty()) {
-						if (child.comment() != null) comments.put(childAbs, child.comment());
-						additions.put(key, childAdditions);
-					}
+				}
+			}
+
+			TomlSchema entrySchema = node.entrySchema();
+			TomlValue.Table mapAdditions = TomlValue.table();
+
+			for (Map.Entry<String, TomlValue> entry : modelMap.members().entrySet()) {
+				String entryKey = entry.getKey();
+				TomlValue entryModelVal = entry.getValue();
+				ConfigPath entryAbs = abs.appended(entryKey);
+				if (!(entryModelVal instanceof TomlValue.Table entryModel)) {
+					throw new TomlEditException("dynamic table entry must be a table: " + entryAbs, entryAbs);
+				}
+				TomlValue docEntryVal = docMap == null ? null : docMap.get(entryKey);
+				TomlValue.Table docEntry;
+				if (docEntryVal == null) {
+					docEntry = null;
+				} else if (docEntryVal instanceof TomlValue.Table table) {
+					docEntry = table;
 				} else {
-					planChildrenIntoExisting(child, key, docVal, modelVal, childAbs, policy, additions, comments, removals);
+					removals.add(entryAbs);
+					docEntry = null;
+				}
+				TomlValue.Table entryAdditions = TomlValue.table();
+
+				planDynamicEntryModelMembers(entrySchema == null ? null : entrySchema.root,
+						docEntry, entryModel, entryAbs, entryAdditions);
+
+				if (entrySchema != null) {
+					TomlValue.Table effectiveDoc = mergeView(docEntry, entryAdditions);
+					TomlValue.Table schemaAdditions = TomlValue.table();
+					planNode(entrySchema.root, effectiveDoc, entryModel, entryAbs, schemaAdditions);
+					mergeInto(entryAdditions, schemaAdditions);
+				}
+
+				if (docEntry == null) {
+					if (entrySchema != null && entrySchema.root.comment() != null) {
+						comments.put(entryAbs, entrySchema.root.comment());
+					}
+					mapAdditions.put(entryKey, entryAdditions);
+				} else if (!entryAdditions.isEmpty()) {
+					mapAdditions.put(entryKey, entryAdditions);
 				}
 			}
-		}
-	}
 
-	private void planChildrenIntoExisting(Node child, String key, TomlValue docVal, TomlValue modelVal, ConfigPath childAbs,
-			ReconcilePolicy policy, TomlValue.Table additions, Comments.Builder comments, List<ConfigPath> removals) {
-		TomlValue.Table modelSub = modelVal instanceof TomlValue.Table mt ? mt : null;
-		if (!(docVal instanceof TomlValue.Table docSub)) {
-			if (hasMaterializableDescendant(child, modelSub)) {
-				throw new TomlEditException("ancestor is not a table: " + childAbs, childAbs);
+			// Entries preserved by INSERT_ONLY still receive declared entry-schema defaults and comments.
+			if (entrySchema != null && policy != ReconcilePolicy.SYNC && docMap != null) {
+				for (Map.Entry<String, TomlValue> existing : docMap.members().entrySet()) {
+					String existingKey = existing.getKey();
+					if (modelMap.containsKey(existingKey) || !(existing.getValue() instanceof TomlValue.Table existingEntry)) {
+						continue;
+					}
+					ConfigPath entryAbs = abs.appended(existingKey);
+					TomlValue.Table entryAdditions = TomlValue.table();
+					planNode(entrySchema.root, existingEntry, existingEntry, entryAbs, entryAdditions);
+					if (!entryAdditions.isEmpty()) {
+						mapAdditions.put(existingKey, entryAdditions);
+					}
+				}
 			}
-			return;
+
+			if (!mapAdditions.isEmpty()) {
+				if (docMap == null && node.comment() != null) {
+					comments.put(abs, node.comment());
+				}
+				additions.put(key, mapAdditions);
+			}
 		}
-		TomlValue.Table childAdditions = TomlValue.table();
-		planNode(child, docSub, modelSub, childAbs, policy, childAdditions, comments, removals);
-		if (!childAdditions.isEmpty()) {
-			additions.put(key, childAdditions);
+
+		private void planDynamicEntryModelMembers(Node schemaNode, TomlValue.Table docTable, TomlValue.Table modelTable,
+				ConfigPath abs, TomlValue.Table outAdditions) {
+			for (Map.Entry<String, TomlValue> entry : modelTable.members().entrySet()) {
+				String key = entry.getKey();
+				TomlValue value = entry.getValue();
+				Node schemaChild = schemaNode == null ? null : schemaNode.children().get(key);
+				if (schemaChild != null && schemaChild.dynamic()) {
+					continue;
+				}
+				ConfigPath childAbs = abs.appended(key);
+				TomlValue docVal = docTable == null ? null : docTable.get(key);
+				if (docVal == null) {
+					if (schemaChild != null && schemaChild.comment() != null) {
+						comments.put(childAbs, schemaChild.comment());
+					}
+					if (value instanceof TomlValue.Table modelSub && schemaChild != null && schemaChild.hasChildren()) {
+						TomlValue.Table childAdditions = TomlValue.table();
+						planDynamicEntryModelMembers(schemaChild, null, modelSub, childAbs, childAdditions);
+						outAdditions.put(key, childAdditions);
+					} else {
+						outAdditions.put(key, TomlTrees.deepCopy(value));
+					}
+				} else if (docVal instanceof TomlValue.Table docSub && value instanceof TomlValue.Table modelSub) {
+					TomlValue.Table childAdditions = TomlValue.table();
+					planDynamicEntryModelMembers(schemaChild, docSub, modelSub, childAbs, childAdditions);
+					if (!childAdditions.isEmpty()) {
+						outAdditions.put(key, childAdditions);
+					}
+				} else if (!(docVal instanceof TomlValue.Table) && value instanceof TomlValue.Table modelSub) {
+					removals.add(childAbs);
+					if (schemaChild != null && schemaChild.comment() != null) {
+						comments.put(childAbs, schemaChild.comment());
+					}
+					TomlValue.Table childAdditions = TomlValue.table();
+					planDynamicEntryModelMembers(schemaChild, null, modelSub, childAbs, childAdditions);
+					outAdditions.put(key, childAdditions);
+				}
+			}
 		}
 	}
 
@@ -315,134 +469,16 @@ public final class TomlSchema {
 		return false;
 	}
 
-	private void planDynamic(Node node, String key, TomlValue docVal, TomlValue modelVal, ConfigPath abs,
-			ReconcilePolicy policy, TomlValue.Table additions, Comments.Builder comments, List<ConfigPath> removals) {
-		if (!(modelVal instanceof TomlValue.Table modelMap)) {
-			throw new TomlEditException("dynamic table model must be a table: " + abs, abs);
-		}
-		TomlValue.Table docMap;
-		if (docVal == null) {
-			docMap = null;
-		} else if (docVal instanceof TomlValue.Table table) {
-			docMap = table;
-		} else {
-			removals.add(abs);
-			docMap = null;
-		}
-
-		if (policy == ReconcilePolicy.SYNC && docMap != null) {
-			for (String existingKey : docMap.members().keySet()) {
-				if (!modelMap.containsKey(existingKey)) {
-					removals.add(abs.appended(existingKey));
-				}
-			}
-		}
-
-		TomlSchema entrySchema = node.entrySchema();
-		TomlValue.Table mapAdditions = TomlValue.table();
-
-		for (Map.Entry<String, TomlValue> entry : modelMap.members().entrySet()) {
-			String entryKey = entry.getKey();
-			TomlValue entryModelVal = entry.getValue();
-			ConfigPath entryAbs = abs.appended(entryKey);
-			if (!(entryModelVal instanceof TomlValue.Table entryModel)) {
-				throw new TomlEditException("dynamic table entry must be a table: " + entryAbs, entryAbs);
-			}
-			TomlValue docEntryVal = docMap == null ? null : docMap.get(entryKey);
-			TomlValue.Table docEntry;
-			if (docEntryVal == null) {
-				docEntry = null;
-			} else if (docEntryVal instanceof TomlValue.Table table) {
-				docEntry = table;
-			} else {
-				removals.add(entryAbs);
-				docEntry = null;
-			}
-			TomlValue.Table entryAdditions = TomlValue.table();
-
-			planDynamicEntryModelMembers(entrySchema == null ? null : entrySchema.root,
-					docEntry, entryModel, entryAbs, entryAdditions, comments);
-
-			if (entrySchema != null) {
-				TomlValue.Table effectiveDoc = mergeView(docEntry, entryAdditions);
-				TomlValue.Table schemaAdditions = TomlValue.table();
-				entrySchema.planNode(entrySchema.root, effectiveDoc, entryModel, entryAbs, policy,
-						schemaAdditions, comments, removals);
-				mergeInto(entryAdditions, schemaAdditions);
-			}
-
-			if (docEntry == null) {
-				if (entrySchema != null && entrySchema.root.comment() != null) {
-					comments.put(entryAbs, entrySchema.root.comment());
-				}
-				mapAdditions.put(entryKey, entryAdditions);
-			} else if (!entryAdditions.isEmpty()) {
-				mapAdditions.put(entryKey, entryAdditions);
-			}
-		}
-
-		// Entries preserved by INSERT_ONLY still receive declared entry-schema defaults and comments.
-		if (entrySchema != null && policy != ReconcilePolicy.SYNC && docMap != null) {
-			for (Map.Entry<String, TomlValue> existing : docMap.members().entrySet()) {
-				String existingKey = existing.getKey();
-				if (modelMap.containsKey(existingKey) || !(existing.getValue() instanceof TomlValue.Table existingEntry)) {
-					continue;
-				}
-				ConfigPath entryAbs = abs.appended(existingKey);
-				TomlValue.Table entryAdditions = TomlValue.table();
-				entrySchema.planNode(entrySchema.root, existingEntry, existingEntry, entryAbs, policy,
-						entryAdditions, comments, removals);
-				if (!entryAdditions.isEmpty()) {
-					mapAdditions.put(existingKey, entryAdditions);
-				}
-			}
-		}
-
-		if (!mapAdditions.isEmpty()) {
-			if (docMap == null && node.comment() != null) {
-				comments.put(abs, node.comment());
-			}
-			additions.put(key, mapAdditions);
-		}
-	}
-
-	private static void planDynamicEntryModelMembers(Node schemaNode, TomlValue.Table docTable, TomlValue.Table modelTable,
-			ConfigPath abs, TomlValue.Table outAdditions, Comments.Builder comments) {
-		for (Map.Entry<String, TomlValue> entry : modelTable.members().entrySet()) {
-			String key = entry.getKey();
-			TomlValue value = entry.getValue();
-			Node schemaChild = schemaNode == null ? null : schemaNode.children().get(key);
-			if (schemaChild != null && schemaChild.dynamic()) {
-				continue;
-			}
-			ConfigPath childAbs = abs.appended(key);
-			TomlValue docVal = docTable == null ? null : docTable.get(key);
-			if (docVal == null) {
-				if (schemaChild != null && schemaChild.comment() != null) {
-					comments.put(childAbs, schemaChild.comment());
-				}
-				if (value instanceof TomlValue.Table modelSub && schemaChild != null && schemaChild.hasChildren()) {
-					TomlValue.Table childAdditions = TomlValue.table();
-					planDynamicEntryModelMembers(schemaChild, null, modelSub, childAbs, childAdditions, comments);
-					outAdditions.put(key, childAdditions);
-				} else {
-					outAdditions.put(key, TomlTrees.deepCopy(value));
-				}
-			} else if (docVal instanceof TomlValue.Table docSub && value instanceof TomlValue.Table modelSub) {
-				TomlValue.Table childAdditions = TomlValue.table();
-				planDynamicEntryModelMembers(schemaChild, docSub, modelSub, childAbs, childAdditions, comments);
-				if (!childAdditions.isEmpty()) {
-					outAdditions.put(key, childAdditions);
-				}
-			}
-		}
-	}
-
+	/**
+	 * Builds the effective post-addition view of an existing dynamic entry so {@code entrySchema}
+	 * skips defaults already supplied by either {@code existing} or {@code additions} (from the
+	 * model). Uses a fresh copy so {@code entryAdditions} cannot alias {@code view}.
+	 */
 	private static TomlValue.Table mergeView(TomlValue.Table existing, TomlValue.Table additions) {
 		if (existing == null) return additions;
 		if (additions.isEmpty()) return existing;
 		TomlValue.Table view = (TomlValue.Table) TomlTrees.deepCopy(existing);
-		mergeInto(view, additions);
+		mergeOverwrite(view, (TomlValue.Table) TomlTrees.deepCopy(additions));
 		return view;
 	}
 
@@ -455,6 +491,19 @@ public final class TomlSchema {
 				target.put(key, srcVal);
 			} else if (dstVal instanceof TomlValue.Table dstTbl && srcVal instanceof TomlValue.Table srcTbl) {
 				mergeInto(dstTbl, srcTbl);
+			}
+		}
+	}
+
+	private static void mergeOverwrite(TomlValue.Table target, TomlValue.Table source) {
+		for (Map.Entry<String, TomlValue> entry : source.members().entrySet()) {
+			String key = entry.getKey();
+			TomlValue srcVal = entry.getValue();
+			TomlValue dstVal = target.get(key);
+			if (dstVal instanceof TomlValue.Table dstTbl && srcVal instanceof TomlValue.Table srcTbl) {
+				mergeOverwrite(dstTbl, srcTbl);
+			} else {
+				target.put(key, srcVal);
 			}
 		}
 	}
@@ -506,6 +555,10 @@ public final class TomlSchema {
 					addDefaults(child, table);
 				}
 			} else if (child.hasChildren()) {
+				if (target.get(entry.getKey()) instanceof TomlValue.Table existingSub) {
+					addDefaults(child, existingSub);
+					continue;
+				}
 				TomlValue.Table sub = TomlValue.table();
 				addDefaults(child, sub);
 				if (sub.isEmpty()) continue;
@@ -524,8 +577,8 @@ public final class TomlSchema {
 	private static int maxDepth(Node node) {
 		int max = 0;
 		for (Node child : node.children().values()) {
-			int childDepth = 1 + (child.dynamic() && child.entrySchema() != null
-					? 1 + child.entrySchema().maxDepth()
+			int childDepth = 1 + (child.dynamic()
+					? 1 + (child.entrySchema() != null ? child.entrySchema().maxDepth() : 0)
 					: maxDepth(child));
 			if (childDepth > max) max = childDepth;
 		}
@@ -548,12 +601,42 @@ public final class TomlSchema {
 		}
 	}
 
-	private record Node(
-			TomlValue defaultValue,
-			String comment,
-			boolean dynamic,
-			TomlSchema entrySchema,
-			Map<String, Node> children) {
+	private static final class Node {
+		private final TomlValue defaultValue;
+		private final String comment;
+		private final boolean dynamic;
+		private final TomlSchema entrySchema;
+		private final Map<String, Node> children;
+
+		private Node(TomlValue defaultValue, String comment, boolean dynamic, TomlSchema entrySchema,
+				Map<String, Node> children) {
+			this.defaultValue = defaultValue;
+			this.comment = comment;
+			this.dynamic = dynamic;
+			this.entrySchema = entrySchema;
+			this.children = children;
+		}
+
+		private TomlValue defaultValue() {
+			return defaultValue;
+		}
+
+		private String comment() {
+			return comment;
+		}
+
+		private boolean dynamic() {
+			return dynamic;
+		}
+
+		private TomlSchema entrySchema() {
+			return entrySchema;
+		}
+
+		private Map<String, Node> children() {
+			return children;
+		}
+
 		private boolean hasChildren() {
 			return !children.isEmpty();
 		}
@@ -665,7 +748,8 @@ public final class TomlSchema {
 		 */
 		public Builder dynamicTable(ConfigPath path, TomlSchema entrySchema) {
 			requireKeyOnlyPath(path, false);
-			if (entrySchema != null && path.size() + 1 + entrySchema.maxDepth() > TomlParser.MAX_DEPTH) {
+			int entryDepth = entrySchema == null ? 0 : entrySchema.maxDepth();
+			if (path.size() + 1 + entryDepth > TomlParser.MAX_DEPTH) {
 				throw new IllegalArgumentException("TOML key nesting exceeds " + TomlParser.MAX_DEPTH);
 			}
 			requireNoDynamicAncestor(path, false);

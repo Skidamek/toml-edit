@@ -180,7 +180,23 @@ final class TomlLexer {
 		return new Cst.Tok(Cst.TokKind.BARE_KEY, slice(start, pos));
 	}
 
-	record StringTok(Cst.Tok token, String decoded) {}
+	static final class StringTok {
+		final Cst.Tok token;
+		final String decoded;
+
+		StringTok(Cst.Tok token, String decoded) {
+			this.token = token;
+			this.decoded = decoded;
+		}
+
+		Cst.Tok token() {
+			return token;
+		}
+
+		String decoded() {
+			return decoded;
+		}
+	}
 
 	/** Reads a single-line basic string "...". */
 	StringTok readBasicString() {

@@ -17,33 +17,27 @@ final class TomlParser {
 	private int depth;
 
 	// Semantic validation tree tracking how each table/array/value was defined
-	private final TableNode rootScope = new TableNode(TableKind.EXPLICIT_HEADER);
+	private static final int TABLE_EXPLICIT = 0;
+	private static final int TABLE_IMPLICIT_SUPER = 1;
+	private static final int TABLE_DOTTED_IMPLICIT = 2;
+	private static final int TABLE_INLINE = 3;
+
+	private final TableNode rootScope = new TableNode(TABLE_EXPLICIT);
 	private TableNode currentScope = rootScope;
 	private int sectionId = 0;
-
-	private enum TableKind {
-		/** Opened explicitly by a [table] header or root. */
-		EXPLICIT_HEADER,
-		/** Auto-created as a super-table of [a.b]; may be explicitly opened once later by [a]. */
-		IMPLICIT_SUPER,
-		/** Auto-created by a dotted key a.b = 1 inside a section; cannot be opened later as [a]. */
-		DOTTED_IMPLICIT,
-		/** Inline table { ... }; sealed once closed. */
-		INLINE
-	}
 
 	private sealed interface ScopeNode permits TableNode, ArrayOfTablesNode, LeafNode {}
 
 	private static final class TableNode implements ScopeNode {
-		TableKind kind;
+		int kind;
 		int ownerSectionId;
 		final Map<String, ScopeNode> children = new HashMap<>();
 
-		TableNode(TableKind kind) {
+		TableNode(int kind) {
 			this(kind, 0);
 		}
 
-		TableNode(TableKind kind, int ownerSectionId) {
+		TableNode(int kind, int ownerSectionId) {
 			this.kind = kind;
 			this.ownerSectionId = ownerSectionId;
 		}
@@ -358,7 +352,7 @@ final class TomlParser {
 		lex.advanceAscii();
 		Cst.Tok open = new Cst.Tok(Cst.TokKind.PUNCT, lex.slice(openStart, lex.pos));
 
-		TableNode inlineScope = new TableNode(TableKind.INLINE);
+		TableNode inlineScope = new TableNode(TABLE_INLINE);
 		List<Cst.InlineEntry> entries = new ArrayList<>();
 		List<Cst.Tok> pendingTrivia = readMultilineTrivia();
 		while (true) {
@@ -460,11 +454,11 @@ final class TomlParser {
 			String seg = keys.get(i);
 			ScopeNode existing = current.children.get(seg);
 			if (existing == null) {
-				TableNode next = new TableNode(TableKind.IMPLICIT_SUPER, sectionId);
+				TableNode next = new TableNode(TABLE_IMPLICIT_SUPER, sectionId);
 				current.children.put(seg, next);
 				current = next;
 			} else if (existing instanceof TableNode tbl) {
-				if (tbl.kind == TableKind.INLINE) {
+				if (tbl.kind == TABLE_INLINE) {
 					throw lex.failAt(ErrorKind.REDEFINED_TABLE, "cannot extend inline table '" + seg + "'", l, c, p);
 				}
 				current = tbl;
@@ -479,13 +473,13 @@ final class TomlParser {
 		if (arrayTable) {
 			if (existing == null) {
 				ArrayOfTablesNode aot = new ArrayOfTablesNode();
-				TableNode elem = new TableNode(TableKind.EXPLICIT_HEADER, sectionId);
+				TableNode elem = new TableNode(TABLE_EXPLICIT, sectionId);
 				aot.elements.add(elem);
 				current.children.put(last, aot);
 				return elem;
 			}
 			if (existing instanceof ArrayOfTablesNode aot) {
-				TableNode elem = new TableNode(TableKind.EXPLICIT_HEADER, sectionId);
+				TableNode elem = new TableNode(TABLE_EXPLICIT, sectionId);
 				aot.elements.add(elem);
 				return elem;
 			}
@@ -493,12 +487,12 @@ final class TomlParser {
 		}
 		// Standard [table] header
 		if (existing == null) {
-			TableNode created = new TableNode(TableKind.EXPLICIT_HEADER, sectionId);
+			TableNode created = new TableNode(TABLE_EXPLICIT, sectionId);
 			current.children.put(last, created);
 			return created;
 		}
-		if (existing instanceof TableNode tbl && tbl.kind == TableKind.IMPLICIT_SUPER) {
-			tbl.kind = TableKind.EXPLICIT_HEADER;
+		if (existing instanceof TableNode tbl && tbl.kind == TABLE_IMPLICIT_SUPER) {
+			tbl.kind = TABLE_EXPLICIT;
 			tbl.ownerSectionId = sectionId;
 			return tbl;
 		}
@@ -511,17 +505,17 @@ final class TomlParser {
 			String seg = keys.get(i);
 			ScopeNode existing = current.children.get(seg);
 			if (existing == null) {
-				TableNode next = new TableNode(TableKind.DOTTED_IMPLICIT, activeSectionId);
+				TableNode next = new TableNode(TABLE_DOTTED_IMPLICIT, activeSectionId);
 				current.children.put(seg, next);
 				current = next;
 			} else if (existing instanceof TableNode tbl) {
-				if (tbl.kind == TableKind.INLINE) {
+				if (tbl.kind == TABLE_INLINE) {
 					throw lex.failAt(ErrorKind.REDEFINED_TABLE, "cannot add keys to inline table '" + seg + "'", l, c, p);
 				}
-				if (tbl.kind == TableKind.EXPLICIT_HEADER) {
+				if (tbl.kind == TABLE_EXPLICIT) {
 					throw lex.failAt(ErrorKind.REDEFINED_TABLE, "cannot add dotted keys to explicitly defined table '" + seg + "'", l, c, p);
 				}
-				if (tbl.kind == TableKind.IMPLICIT_SUPER) {
+				if (tbl.kind == TABLE_IMPLICIT_SUPER) {
 					throw lex.failAt(ErrorKind.REDEFINED_TABLE, "cannot add dotted keys to super-table '" + seg + "' defined by a header", l, c, p);
 				}
 				if (!insideInline && tbl.ownerSectionId != activeSectionId) {
@@ -537,7 +531,7 @@ final class TomlParser {
 			throw lex.failAt(ErrorKind.DUPLICATE_KEY, "duplicate key '" + last + "'", l, c, p);
 		}
 		if (val instanceof Cst.InlineTable) {
-			current.children.put(last, new TableNode(TableKind.INLINE, activeSectionId));
+			current.children.put(last, new TableNode(TABLE_INLINE, activeSectionId));
 		} else {
 			current.children.put(last, LeafNode.INSTANCE);
 		}

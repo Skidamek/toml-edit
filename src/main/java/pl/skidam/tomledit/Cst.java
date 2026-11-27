@@ -22,7 +22,23 @@ final class Cst {
 		PUNCT
 	}
 
-	record Tok(TokKind kind, byte[] bytes) {}
+	static final class Tok {
+		final TokKind kind;
+		final byte[] bytes;
+
+		Tok(TokKind kind, byte[] bytes) {
+			this.kind = kind;
+			this.bytes = bytes;
+		}
+
+		TokKind kind() {
+			return kind;
+		}
+
+		byte[] bytes() {
+			return bytes;
+		}
+	}
 
 	/** A dotted or single key preserving exact token spelling and whitespace around dots. */
 	static final class KeyPath {
@@ -250,75 +266,98 @@ final class Cst {
 
 	// ------------------------------------------------------------------ rendering
 
-	static byte[] render(Doc doc) {
-		int total = byteLength(doc);
-		byte[] out = new byte[total];
-		int offset = 0;
-		if (doc.bom != null) offset = writeTok(doc.bom, out, offset);
-		for (Item item : doc.rootItems) offset = renderItem(item, out, offset);
-		for (Section section : doc.sections) offset = renderSection(section, out, offset);
-		return out;
-	}
+	private static final class ByteSink {
+		byte[] out;
+		int offset;
 
-	private static int byteLength(Doc doc) {
-		int len = doc.bom != null ? doc.bom.bytes().length : 0;
-		for (Item item : doc.rootItems) len += itemLength(item);
-		for (Section section : doc.sections) len += sectionLength(section);
-		return len;
-	}
-
-	private static int sectionLength(Section section) {
-		int len = 0;
-		for (TriviaLine comment : section.leadingComments) len += toksLength(comment.tokens);
-		len += toksLength(section.leadingWs);
-		len += section.openBracket.bytes().length;
-		len += toksLength(section.preKeyWs);
-		len += toksLength(section.headerKey.tokens);
-		len += toksLength(section.postKeyWs);
-		len += section.closeBracket.bytes().length;
-		len += toksLength(section.trailingTrivia);
-		for (Item item : section.items) len += itemLength(item);
-		return len;
-	}
-
-	private static int itemLength(Item item) {
-		if (item instanceof TriviaLine trivia) return toksLength(trivia.tokens);
-		Entry entry = (Entry) item;
-		int len = 0;
-		for (TriviaLine comment : entry.leadingComments) len += toksLength(comment.tokens);
-		len += toksLength(entry.leadingWs);
-		len += toksLength(entry.key.tokens);
-		len += toksLength(entry.eqTrivia);
-		len += valLength(entry.value);
-		len += toksLength(entry.trailingTrivia);
-		return len;
-	}
-
-	private static int valLength(Val val) {
-		if (val instanceof Scalar scalar) return scalar.token.bytes().length;
-		if (val instanceof Arr arr) {
-			int len = arr.openBracket.bytes().length + arr.closeBracket.bytes().length + toksLength(arr.trailingTrivia);
-			for (ArrayItem item : arr.items) {
-				len += toksLength(item.leadingTrivia) + valLength(item.value) + toksLength(item.postValueTrivia)
-						+ (item.comma != null ? item.comma.bytes().length : 0) + toksLength(item.trailingSameLineTrivia);
+		void accept(Tok tok) {
+			byte[] bytes = tok.bytes;
+			if (out != null) {
+				System.arraycopy(bytes, 0, out, offset, bytes.length);
 			}
-			return len;
+			offset += bytes.length;
+		}
+	}
+
+	static byte[] render(Doc doc) {
+		ByteSink sink = new ByteSink();
+		walkDoc(doc, sink);
+		sink.out = new byte[sink.offset];
+		sink.offset = 0;
+		walkDoc(doc, sink);
+		return sink.out;
+	}
+
+	private static void walkDoc(Doc doc, ByteSink sink) {
+		if (doc.bom != null) sink.accept(doc.bom);
+		for (Item item : doc.rootItems) walkItem(item, sink);
+		for (Section section : doc.sections) walkSection(section, sink);
+	}
+
+	private static void walkSection(Section section, ByteSink sink) {
+		for (TriviaLine comment : section.leadingComments) walkToks(comment.tokens, sink);
+		walkToks(section.leadingWs, sink);
+		sink.accept(section.openBracket);
+		walkToks(section.preKeyWs, sink);
+		walkToks(section.headerKey.tokens, sink);
+		walkToks(section.postKeyWs, sink);
+		sink.accept(section.closeBracket);
+		walkToks(section.trailingTrivia, sink);
+		for (Item item : section.items) walkItem(item, sink);
+	}
+
+	private static void walkItem(Item item, ByteSink sink) {
+		if (item instanceof TriviaLine trivia) {
+			walkToks(trivia.tokens, sink);
+			return;
+		}
+		Entry entry = (Entry) item;
+		for (TriviaLine comment : entry.leadingComments) walkToks(comment.tokens, sink);
+		walkToks(entry.leadingWs, sink);
+		walkToks(entry.key.tokens, sink);
+		walkToks(entry.eqTrivia, sink);
+		walkVal(entry.value, sink);
+		walkToks(entry.trailingTrivia, sink);
+	}
+
+	private static void walkVal(Val val, ByteSink sink) {
+		if (val instanceof Scalar scalar) {
+			sink.accept(scalar.token);
+			return;
+		}
+		if (val instanceof Arr arr) {
+			sink.accept(arr.openBracket);
+			for (ArrayItem item : arr.items) {
+				walkToks(item.leadingTrivia, sink);
+				walkVal(item.value, sink);
+				walkToks(item.postValueTrivia, sink);
+				if (item.comma != null) sink.accept(item.comma);
+				walkToks(item.trailingSameLineTrivia, sink);
+			}
+			walkToks(arr.trailingTrivia, sink);
+			sink.accept(arr.closeBracket);
+			return;
 		}
 		InlineTable tbl = (InlineTable) val;
-		int len = tbl.openBrace.bytes().length + tbl.closeBrace.bytes().length + toksLength(tbl.trailingTrivia);
+		sink.accept(tbl.openBrace);
 		for (InlineEntry entry : tbl.entries) {
-			len += toksLength(entry.leadingTrivia) + toksLength(entry.key.tokens) + toksLength(entry.eqTrivia)
-					+ valLength(entry.value) + toksLength(entry.postValueTrivia)
-					+ (entry.comma != null ? entry.comma.bytes().length : 0) + toksLength(entry.trailingSameLineTrivia);
+			walkToks(entry.leadingTrivia, sink);
+			walkToks(entry.key.tokens, sink);
+			walkToks(entry.eqTrivia, sink);
+			walkVal(entry.value, sink);
+			walkToks(entry.postValueTrivia, sink);
+			if (entry.comma != null) sink.accept(entry.comma);
+			walkToks(entry.trailingSameLineTrivia, sink);
 		}
-		return len;
+		walkToks(tbl.trailingTrivia, sink);
+		sink.accept(tbl.closeBrace);
 	}
 
-	private static int toksLength(List<Tok> toks) {
-		int len = 0;
-		for (Tok tok : toks) len += tok.bytes().length;
-		return len;
+	private static void walkToks(List<Tok> toks, ByteSink sink) {
+		for (Tok tok : toks) sink.accept(tok);
 	}
+
+	// ------------------------------------------------------------------ depth validation
 
 	/**
 	 * Verifies that container nesting and dotted-key depths stay within {@code maxDepth} so every
@@ -366,74 +405,6 @@ final class Cst {
 				validateValDepth(entry.value, next, maxDepth);
 			}
 		}
-	}
-
-	private static int renderSection(Section section, byte[] out, int offset) {
-		for (TriviaLine comment : section.leadingComments) offset = writeToks(comment.tokens, out, offset);
-		offset = writeToks(section.leadingWs, out, offset);
-		offset = writeTok(section.openBracket, out, offset);
-		offset = writeToks(section.preKeyWs, out, offset);
-		offset = writeToks(section.headerKey.tokens, out, offset);
-		offset = writeToks(section.postKeyWs, out, offset);
-		offset = writeTok(section.closeBracket, out, offset);
-		offset = writeToks(section.trailingTrivia, out, offset);
-		for (Item item : section.items) offset = renderItem(item, out, offset);
-		return offset;
-	}
-
-	private static int renderItem(Item item, byte[] out, int offset) {
-		if (item instanceof TriviaLine trivia) {
-			return writeToks(trivia.tokens, out, offset);
-		}
-		Entry entry = (Entry) item;
-		for (TriviaLine comment : entry.leadingComments) offset = writeToks(comment.tokens, out, offset);
-		offset = writeToks(entry.leadingWs, out, offset);
-		offset = writeToks(entry.key.tokens, out, offset);
-		offset = writeToks(entry.eqTrivia, out, offset);
-		offset = renderVal(entry.value, out, offset);
-		return writeToks(entry.trailingTrivia, out, offset);
-	}
-
-	private static int renderVal(Val val, byte[] out, int offset) {
-		if (val instanceof Scalar scalar) {
-			return writeTok(scalar.token, out, offset);
-		}
-		if (val instanceof Arr arr) {
-			offset = writeTok(arr.openBracket, out, offset);
-			for (ArrayItem item : arr.items) {
-				offset = writeToks(item.leadingTrivia, out, offset);
-				offset = renderVal(item.value, out, offset);
-				offset = writeToks(item.postValueTrivia, out, offset);
-				if (item.comma != null) offset = writeTok(item.comma, out, offset);
-				offset = writeToks(item.trailingSameLineTrivia, out, offset);
-			}
-			offset = writeToks(arr.trailingTrivia, out, offset);
-			return writeTok(arr.closeBracket, out, offset);
-		}
-		InlineTable tbl = (InlineTable) val;
-		offset = writeTok(tbl.openBrace, out, offset);
-		for (InlineEntry entry : tbl.entries) {
-			offset = writeToks(entry.leadingTrivia, out, offset);
-			offset = writeToks(entry.key.tokens, out, offset);
-			offset = writeToks(entry.eqTrivia, out, offset);
-			offset = renderVal(entry.value, out, offset);
-			offset = writeToks(entry.postValueTrivia, out, offset);
-			if (entry.comma != null) offset = writeTok(entry.comma, out, offset);
-			offset = writeToks(entry.trailingSameLineTrivia, out, offset);
-		}
-		offset = writeToks(tbl.trailingTrivia, out, offset);
-		return writeTok(tbl.closeBrace, out, offset);
-	}
-
-	private static int writeToks(List<Tok> toks, byte[] out, int offset) {
-		for (Tok tok : toks) offset = writeTok(tok, out, offset);
-		return offset;
-	}
-
-	private static int writeTok(Tok tok, byte[] out, int offset) {
-		byte[] bytes = tok.bytes();
-		System.arraycopy(bytes, 0, out, offset, bytes.length);
-		return offset + bytes.length;
 	}
 
 	// ------------------------------------------------------------------ semantic derivation

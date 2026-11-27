@@ -17,6 +17,10 @@ tasks.withType<JavaCompile> {
     options.compilerArgs.addAll(listOf("-Xlint:all", "-Werror"))
 }
 
+tasks.compileJava {
+    options.debugOptions.debugLevel = "lines,source"
+}
+
 tasks.javadoc {
     isFailOnError = true
     (options as StandardJavadocDocletOptions).apply {
@@ -28,6 +32,8 @@ tasks.javadoc {
 }
 
 tasks.jar {
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
     from(rootProject.file("LICENSE")) {
         into("META-INF")
     }

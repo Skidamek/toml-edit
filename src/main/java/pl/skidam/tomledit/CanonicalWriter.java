@@ -1,10 +1,5 @@
 package pl.skidam.tomledit;
 
-import java.nio.ByteBuffer;
-import java.nio.CharBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CharsetEncoder;
-import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
@@ -34,11 +29,7 @@ final class CanonicalWriter {
 	}
 
 	static byte[] write(TomlValue.Table root, Comments comments) {
-		Objects.requireNonNull(root, "root");
-		Objects.requireNonNull(comments, "comments");
-		CanonicalWriter writer = new CanonicalWriter(comments);
-		writer.writeDocument(root);
-		return encodeUtf8Strict(writer.out.toString());
+		return writeString(root, comments).getBytes(StandardCharsets.UTF_8);
 	}
 
 	static String writeString(TomlValue.Table root, Comments comments) {
@@ -47,7 +38,7 @@ final class CanonicalWriter {
 		CanonicalWriter writer = new CanonicalWriter(comments);
 		writer.writeDocument(root);
 		String rendered = writer.out.toString();
-		validateUtf16Surrogates(rendered);
+		Utf8.validateUtf16(rendered);
 		return rendered;
 	}
 
@@ -57,36 +48,8 @@ final class CanonicalWriter {
 		CanonicalWriter writer = new CanonicalWriter(Comments.NONE);
 		writer.writeInlineValue(value);
 		String rendered = writer.out.toString();
-		validateUtf16Surrogates(rendered);
+		Utf8.validateUtf16(rendered);
 		return rendered;
-	}
-
-	static void validateUtf16Surrogates(String text) {
-		for (int i = 0; i < text.length(); i++) {
-			char c = text.charAt(i);
-			if (Character.isHighSurrogate(c)) {
-				if (i + 1 >= text.length() || !Character.isLowSurrogate(text.charAt(i + 1))) {
-					throw new TomlEditException("cannot encode unpaired UTF-16 surrogate to UTF-8");
-				}
-				i++;
-			} else if (Character.isLowSurrogate(c)) {
-				throw new TomlEditException("cannot encode unpaired UTF-16 surrogate to UTF-8");
-			}
-		}
-	}
-
-	static byte[] encodeUtf8Strict(String text) {
-		CharsetEncoder encoder = StandardCharsets.UTF_8.newEncoder()
-				.onMalformedInput(CodingErrorAction.REPORT)
-				.onUnmappableCharacter(CodingErrorAction.REPORT);
-		try {
-			ByteBuffer buf = encoder.encode(CharBuffer.wrap(text));
-			byte[] bytes = new byte[buf.remaining()];
-			buf.get(bytes);
-			return bytes;
-		} catch (CharacterCodingException e) {
-			throw new TomlEditException("cannot encode unpaired UTF-16 surrogate to UTF-8", null, e);
-		}
 	}
 
 	private void writeDocument(TomlValue.Table root) {

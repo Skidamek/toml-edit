@@ -1,10 +1,5 @@
 package pl.skidam.tomledit;
 
-import java.nio.ByteBuffer;
-import java.nio.CharBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CharsetEncoder;
-import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 
@@ -32,18 +27,11 @@ public final class TomlEdit {
 	 */
 	public static ParseResult parse(String text) {
 		Objects.requireNonNull(text, "text");
-		CharsetEncoder encoder = StandardCharsets.UTF_8.newEncoder()
-				.onMalformedInput(CodingErrorAction.REPORT)
-				.onUnmappableCharacter(CodingErrorAction.REPORT);
-		byte[] bytes;
-		try {
-			ByteBuffer buf = encoder.encode(CharBuffer.wrap(text));
-			bytes = new byte[buf.remaining()];
-			buf.get(bytes);
-		} catch (CharacterCodingException e) {
-			return unpairedSurrogateError(text);
+		int bad = Utf8.firstUnpairedSurrogate(text);
+		if (bad >= 0) {
+			return unpairedSurrogateError(text, bad);
 		}
-		return parseOwned(bytes);
+		return parseOwned(text.getBytes(StandardCharsets.UTF_8));
 	}
 
 	/**
@@ -97,39 +85,40 @@ public final class TomlEdit {
 		}
 	}
 
-	private static ParseError unpairedSurrogateError(String text) {
+	private static ParseError unpairedSurrogateError(String text, int badIndex) {
 		int line = 1;
 		int col = 1;
 		int byteOffset = 0;
-		for (int i = 0; i < text.length(); ) {
+		int i = 0;
+		while (i < badIndex) {
 			char c = text.charAt(i);
 			if (Character.isHighSurrogate(c)) {
-				if (i + 1 < text.length() && Character.isLowSurrogate(text.charAt(i + 1))) {
-					i += 2;
-					col++;
-					byteOffset += 4;
-					continue;
-				}
-				return new ParseError(ErrorKind.INVALID_UTF8, "input contains an unpaired UTF-16 surrogate", line, col, byteOffset);
-			}
-			if (Character.isLowSurrogate(c)) {
-				return new ParseError(ErrorKind.INVALID_UTF8, "input contains an unpaired UTF-16 surrogate", line, col, byteOffset);
+				i += 2;
+				col++;
+				byteOffset += 4;
+				continue;
 			}
 			if (c == '\n') {
 				line++;
 				col = 1;
 				byteOffset++;
-			} else if (c == '\r' && i + 1 < text.length() && text.charAt(i + 1) == '\n') {
 				i++;
+			} else if (c == '\r') {
 				line++;
 				col = 1;
-				byteOffset += 2;
+				if (i + 1 < badIndex && text.charAt(i + 1) == '\n') {
+					byteOffset += 2;
+					i += 2;
+				} else {
+					byteOffset++;
+					i++;
+				}
 			} else {
 				col++;
 				byteOffset += c < 0x80 ? 1 : (c < 0x800 ? 2 : 3);
+				i++;
 			}
-			i++;
 		}
-		return new ParseError(ErrorKind.INVALID_UTF8, "input is not valid UTF-8", line, col, byteOffset);
+		return new ParseError(ErrorKind.INVALID_UTF8, "input contains an unpaired UTF-16 surrogate", line, col, byteOffset);
 	}
 }

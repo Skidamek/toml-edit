@@ -13,9 +13,9 @@ import java.util.Set;
 final class CstArrayEditor {
 	private CstArrayEditor() {}
 
-	static void arrayInsert(Cst.Arr arr, int index, TomlValue value, byte[] docNl) {
+	static void arrayInsert(Cst.Arr arr, int index, TomlValue value, byte[] docNl, ConfigPath path) {
 		if (index < 0 || index > arr.items.size()) {
-			throw new TomlEditException("array index " + index + " out of range (size " + arr.items.size() + ")");
+			throw new TomlEditException("array index " + index + " out of range (size " + arr.items.size() + ")", path);
 		}
 		Cst.Val newVal = Cst.parseInlineVal(value);
 		boolean vertical = isVertical(arr);
@@ -46,9 +46,9 @@ final class CstArrayEditor {
 		}
 	}
 
-	static void arrayRemove(Cst.Arr arr, int index) {
+	static void arrayRemove(Cst.Arr arr, int index, ConfigPath path) {
 		if (index < 0 || index >= arr.items.size()) {
-			throw new TomlEditException("array index " + index + " out of range (size " + arr.items.size() + ")");
+			throw new TomlEditException("array index " + index + " out of range (size " + arr.items.size() + ")", path);
 		}
 		if (arr.items.size() == 1) {
 			arr.items.clear();
@@ -98,14 +98,14 @@ final class CstArrayEditor {
 				arr.items.clear();
 				arr.trailingTrivia.clear();
 				for (int i = 0; i < targetElems.size(); i++) {
-					arrayInsert(arr, i, targetElems.get(i), docNl);
+					arrayInsert(arr, i, targetElems.get(i), docNl, null);
 				}
 			} else {
 				// INSERT_ONLY budget fallback: append only target elements not already present (idempotent!)
 				Set<TomlValue> existing = new HashSet<>(docElems);
 				for (TomlValue elem : targetElems) {
 					if (!existing.contains(elem)) {
-						arrayInsert(arr, arr.items.size(), elem, docNl);
+						arrayInsert(arr, arr.items.size(), elem, docNl, null);
 						existing.add(elem);
 					}
 				}
@@ -122,11 +122,11 @@ final class CstArrayEditor {
 				targetMatched[pair[1]] = true;
 			}
 			for (int i = docElems.size() - 1; i >= 0; i--) {
-				if (!docMatched[i]) arrayRemove(arr, i);
+				if (!docMatched[i]) arrayRemove(arr, i, null);
 			}
 			// Pass 2: insert unmatched target elements at their exact target indices left-to-right
 			for (int j = 0; j < targetElems.size(); j++) {
-				if (!targetMatched[j]) arrayInsert(arr, j, targetElems.get(j), docNl);
+				if (!targetMatched[j]) arrayInsert(arr, j, targetElems.get(j), docNl, null);
 			}
 		} else {
 			// INSERT_ONLY: insert unmatched target elements ahead of the next matched doc element (or at tail)
@@ -136,14 +136,14 @@ final class CstArrayEditor {
 				int docPos = pair[0] + inserted;
 				int targetPos = pair[1];
 				for (int j = prevTarget + 1; j < targetPos; j++) {
-					arrayInsert(arr, docPos, targetElems.get(j), docNl);
+					arrayInsert(arr, docPos, targetElems.get(j), docNl, null);
 					docPos++;
 					inserted++;
 				}
 				prevTarget = targetPos;
 			}
 			for (int j = prevTarget + 1; j < targetElems.size(); j++) {
-				arrayInsert(arr, arr.items.size(), targetElems.get(j), docNl);
+				arrayInsert(arr, arr.items.size(), targetElems.get(j), docNl, null);
 			}
 		}
 	}

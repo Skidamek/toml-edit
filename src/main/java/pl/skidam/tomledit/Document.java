@@ -8,7 +8,7 @@ import java.util.function.Consumer;
 /**
  * Parsed TOML 1.1.0 document holding the lossless concrete syntax tree.
  *
- * <p>Every mutating operation is atomic (INV-5): if an invalid argument or path throws
+ * <p>Every mutating operation is atomic: if an invalid argument or path throws
  * {@link TomlEditException}, the document's bytes and tree remain unchanged. Multiple operations
  * can be grouped into one atomic transaction with {@link #atomic(Consumer)}. Not thread-safe.
  */
@@ -99,9 +99,9 @@ public final class Document implements ParseResult {
 
 	/**
 	 * Executes multiple edits against this document as a single atomic transaction. If {@code edits}
-	 * throws any {@link RuntimeException}, all changes made within the block are rolled back so the
-	 * document stays byte-for-byte unchanged. Grouping sequential edits also avoids intermediate
-	 * snapshots.
+	 * throws any {@link RuntimeException} or {@link Error}, all changes made within the block are
+	 * rolled back so the document stays byte-for-byte unchanged. Grouping sequential edits also
+	 * avoids intermediate snapshots.
 	 *
 	 * <p>Let exceptions propagate out of {@code edits} to trigger rollback; catching a failed edit
 	 * inside the block does not roll back that individual step.
@@ -151,7 +151,7 @@ public final class Document implements ParseResult {
 				return;
 			}
 			Cst.Arr arr = asArray(target, path);
-			CstArrayEditor.arrayInsert(arr, index, value, CstEntryEditor.detectDocNewline(cst));
+			CstArrayEditor.arrayInsert(arr, index, value, CstEntryEditor.detectDocNewline(cst), path);
 		});
 	}
 
@@ -170,7 +170,7 @@ public final class Document implements ParseResult {
 				return;
 			}
 			Cst.Arr arr = asArray(target, path);
-			CstArrayEditor.arrayRemove(arr, index);
+			CstArrayEditor.arrayRemove(arr, index, path);
 		});
 	}
 
@@ -298,7 +298,7 @@ public final class Document implements ParseResult {
 			action.run();
 			Cst.validateDepth(cst, TomlParser.MAX_DEPTH);
 			textCache = null;
-		} catch (RuntimeException e) {
+		} catch (RuntimeException | Error e) {
 			this.cst = TomlParser.parse(snapshot);
 			this.textCache = snapshot;
 			throw e;

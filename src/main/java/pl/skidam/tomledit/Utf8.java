@@ -1,11 +1,44 @@
 package pl.skidam.tomledit;
 
+import java.nio.charset.StandardCharsets;
+
 /**
- * Byte-level UTF-8 helpers over already-validated text. Decoding is only ever called on sequences
- * the validator accepted, so these are safe by construction.
+ * Byte-level UTF-8 helpers over already-validated text and strict UTF-16 surrogate checks. Decoding
+ * is only ever called on sequences the validator accepted, so these are safe by construction.
  */
 final class Utf8 {
 	private Utf8() {}
+
+	/**
+	 * Returns the UTF-16 char index of the first unpaired surrogate in {@code text}, or -1 when all
+	 * surrogates form valid pairs.
+	 */
+	static int firstUnpairedSurrogate(String text) {
+		int len = text.length();
+		for (int i = 0; i < len; i++) {
+			char c = text.charAt(i);
+			if (Character.isHighSurrogate(c)) {
+				if (i + 1 >= len || !Character.isLowSurrogate(text.charAt(i + 1))) {
+					return i;
+				}
+				i++;
+			} else if (Character.isLowSurrogate(c)) {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	static void validateUtf16(String text) {
+		if (firstUnpairedSurrogate(text) >= 0) {
+			throw new TomlEditException("cannot encode unpaired UTF-16 surrogate to UTF-8");
+		}
+	}
+
+	static byte[] encodeStrict(String text) {
+		validateUtf16(text);
+		return text.getBytes(StandardCharsets.UTF_8);
+	}
 
 	static boolean isHex(byte b) {
 		return b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F';

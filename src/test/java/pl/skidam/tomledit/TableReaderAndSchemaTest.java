@@ -8,6 +8,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -18,6 +19,10 @@ final class TableReaderAndSchemaTest {
 		HOLEPUNCH,
 		MY_MODE,
 		HTTP
+	}
+
+	enum MixedMode {
+		Camel_Case
 	}
 
 	private static Document doc(String src) {
@@ -823,5 +828,130 @@ final class TableReaderAndSchemaTest {
 		assertEquals(ConfigPath.of("missing"), assertThrows(TomlValidationException.class, () -> r.requireStringList("missing")).path());
 		assertEquals(ConfigPath.of("missing"), assertThrows(TomlValidationException.class, () -> r.requireLongList("missing")).path());
 		assertTrue(r.unknownKeys().isEmpty());
+	}
+
+	@Test
+	void tableDefaultRefinementsMatchAcrossDefaultTreeCanonicalAndEnsureDefaults() {
+		TomlSchema schema = TomlSchema.builder()
+				.field(ConfigPath.of("t"), TomlValue.table()
+						.put("a", TomlValue.integer(1))
+						.put("keep", TomlValue.bool(true))
+						.put("sub", TomlValue.table()
+								.put("keep-sub", TomlValue.str("stay"))
+								.put("x", TomlValue.integer(1))))
+				.field(ConfigPath.of("t", "a"), TomlValue.integer(2), "refined a")
+				.field(ConfigPath.of("t", "sub", "x"), TomlValue.integer(9), "refined x")
+				.build();
+
+		TomlValue.Table expected = TomlValue.table().put("t", TomlValue.table()
+				.put("a", TomlValue.integer(2))
+				.put("keep", TomlValue.bool(true))
+				.put("sub", TomlValue.table()
+						.put("keep-sub", TomlValue.str("stay"))
+						.put("x", TomlValue.integer(9))));
+
+		assertEquals(expected, schema.defaultTree());
+
+		String canonical = schema.canonicalString();
+		assertEquals(expected, TomlEdit.parse(canonical).document().tree());
+		assertTrue(canonical.contains("# refined a\na = 2\n"), canonical);
+		assertTrue(canonical.contains("# refined x\nx = 9\n"), canonical);
+
+		Document emptyEnsure = Document.empty();
+		schema.ensureDefaults(emptyEnsure);
+		assertEquals(expected, emptyEnsure.tree());
+		assertEquals("refined a", emptyEnsure.attachedComment(ConfigPath.of("t", "a")).orElseThrow());
+		assertEquals("refined x", emptyEnsure.attachedComment(ConfigPath.of("t", "sub", "x")).orElseThrow());
+	}
+
+	@Test
+	void applyReplacesScalarWithModelTableWhenSchemaHasRefinedTableDefault() {
+		TomlSchema schema = TomlSchema.builder()
+				.comment(ConfigPath.of("t"), "t doc")
+				.field(ConfigPath.of("t"), TomlValue.table().put("a", TomlValue.integer(1)))
+				.field(ConfigPath.of("t", "a"), TomlValue.integer(2), "a doc")
+				.field(ConfigPath.of("t", "b"), TomlValue.integer(3), "b doc")
+				.build();
+
+		Document doc = doc("t = 42\n");
+		TomlValue.Table model = TomlValue.table().put("t", TomlValue.table().put("a", TomlValue.integer(99)));
+		schema.apply(doc, model, ReconcilePolicy.SYNC);
+
+		String out = doc.textString();
+		assertTrue(out.contains("# t doc\n[t]\n"), out);
+		assertTrue(out.contains("# a doc\na = 99\n"), out);
+		assertTrue(out.contains("# b doc\nb = 3\n"), out);
+	}
+
+	@Test
+	void applyReplacesScalarWithUnmentionedNestedDynamicTableViaReconcile() {
+		TomlSchema schema = TomlSchema.builder()
+				.comment(ConfigPath.of("outer"), "outer doc")
+				.dynamicTable(ConfigPath.of("outer", "groups"))
+				.build();
+
+		Document doc = doc("outer = 42\n");
+		TomlValue.Table model = TomlValue.table().put("outer", TomlValue.table().put("other", TomlValue.integer(1)));
+		schema.apply(doc, model, ReconcilePolicy.SYNC);
+		assertEquals(model, doc.tree());
+		assertEquals("outer = { other = 1 }\n", doc.textString());
+	}
+
+	@Test
+	void dynamicEntryReplacesScalarWithTableKeepingBothModelMembersAndEntryDefaults() {
+		TomlSchema entry = TomlSchema.builder()
+				.comment(ConfigPath.of("meta"), "meta doc")
+				.field(ConfigPath.of("meta", "x"), TomlValue.integer(1), "x doc")
+				.build();
+		TomlSchema schema = TomlSchema.builder().dynamicTable(ConfigPath.of("groups"), entry).build();
+
+		Document doc = doc("[groups.a]\nmeta = 42\n");
+		TomlValue.Table model = TomlValue.table().put("groups", TomlValue.table()
+				.put("a", TomlValue.table().put("meta", TomlValue.table().put("y", TomlValue.integer(9)))));
+
+		schema.apply(doc, model, ReconcilePolicy.SYNC);
+		String out = doc.textString();
+		assertTrue(out.contains("# meta doc\n[groups.a.meta]\n"), out);
+		assertTrue(out.contains("y = 9\n"), out);
+		assertTrue(out.contains("# x doc\nx = 1\n"), out);
+
+		byte[] once = doc.text();
+		schema.apply(doc, model, ReconcilePolicy.SYNC);
+		assertArrayEquals(once, doc.text());
+	}
+
+	@Test
+	void dynamicTableEnforcesMaxDepthBoundaryForNullEntrySchema() {
+		List<ConfigPath.Segment> segs255 = new ArrayList<>();
+		for (int i = 0; i < TomlParser.MAX_DEPTH; i++) segs255.add(new ConfigPath.Segment.Key("k"));
+		ConfigPath path255 = new ConfigPath(segs255);
+		assertThrows(IllegalArgumentException.class, () -> TomlSchema.builder().dynamicTable(path255));
+
+		ConfigPath path254 = path255.parent();
+		assertDoesNotThrow(() -> TomlSchema.builder().dynamicTable(path254).build());
+	}
+
+	@Test
+	void readerRequireCollectionsAndMixedCaseEnumMatchingWork() {
+		String src = """
+				tags = ["a", "b", "a"]
+				ports = [80, 443]
+				modes = ["http", "my-mode"]
+				mixed = "camel-case"
+				""";
+		TableReader r = TomlEdit.parse(src).document().reader();
+
+		assertEquals(Set.of("a", "b"), r.requireStringSet("tags"));
+		assertEquals(List.of(80, 443), r.requireIntList("ports"));
+		assertEquals(List.of(Mode.HTTP, Mode.MY_MODE), r.requireEnumList("modes", Mode.class));
+		assertEquals(MixedMode.Camel_Case, r.requireEnum("mixed", MixedMode.class));
+		assertTrue(r.unknownKeys().isEmpty());
+
+		assertEquals(ConfigPath.of("missing-set"),
+				assertThrows(TomlValidationException.class, () -> r.requireStringSet("missing-set")).path());
+		assertEquals(ConfigPath.of("missing-ints"),
+				assertThrows(TomlValidationException.class, () -> r.requireIntList("missing-ints")).path());
+		assertEquals(ConfigPath.of("missing-enums"),
+				assertThrows(TomlValidationException.class, () -> r.requireEnumList("missing-enums", Mode.class)).path());
 	}
 }

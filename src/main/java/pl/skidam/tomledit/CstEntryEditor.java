@@ -234,7 +234,7 @@ final class CstEntryEditor {
 		if (trailingNote != null) {
 			String cleanNote = CanonicalWriter.sanitizeCommentLine(normalizeCommentInput(trailingNote).replace('\n', ' '));
 			trailing.add(new Cst.Tok(Cst.TokKind.WS, new byte[] {' '}));
-			trailing.add(new Cst.Tok(Cst.TokKind.COMMENT, CanonicalWriter.encodeUtf8Strict("# " + cleanNote)));
+			trailing.add(new Cst.Tok(Cst.TokKind.COMMENT, Utf8.encodeStrict("# " + cleanNote)));
 		}
 		trailing.add(new Cst.Tok(Cst.TokKind.NL, nl));
 		items.add(insertAt, new Cst.Entry(comments, leadingWs, keyPath, eqTrivia, val, trailing));
@@ -271,7 +271,7 @@ final class CstEntryEditor {
 	static Cst.KeyPath buildSingleKeyPath(String key) {
 		String spelled = CanonicalWriter.formatKey(key);
 		Cst.TokKind kind = spelled.startsWith("\"") ? Cst.TokKind.BASIC_STR : Cst.TokKind.BARE_KEY;
-		return new Cst.KeyPath(List.of(new Cst.Tok(kind, CanonicalWriter.encodeUtf8Strict(spelled))), List.of(key));
+		return new Cst.KeyPath(List.of(new Cst.Tok(kind, Utf8.encodeStrict(spelled))), List.of(key));
 	}
 
 	static Cst.KeyPath buildDottedKeyPath(ConfigPath path) {
@@ -288,7 +288,7 @@ final class CstEntryEditor {
 			if (i > 0) toks.add(new Cst.Tok(Cst.TokKind.PUNCT, new byte[] {'.'}));
 			String spelled = CanonicalWriter.formatKey(keys.get(i));
 			Cst.TokKind kind = spelled.startsWith("\"") ? Cst.TokKind.BASIC_STR : Cst.TokKind.BARE_KEY;
-			toks.add(new Cst.Tok(kind, CanonicalWriter.encodeUtf8Strict(spelled)));
+			toks.add(new Cst.Tok(kind, Utf8.encodeStrict(spelled)));
 		}
 		return new Cst.KeyPath(toks, keys);
 	}
@@ -375,7 +375,7 @@ final class CstEntryEditor {
 			List<Cst.Tok> toks = new ArrayList<>();
 			if (indent.length > 0) toks.add(new Cst.Tok(Cst.TokKind.WS, indent));
 			String line = clean.isEmpty() ? "#" : "# " + clean;
-			toks.add(new Cst.Tok(Cst.TokKind.COMMENT, CanonicalWriter.encodeUtf8Strict(line)));
+			toks.add(new Cst.Tok(Cst.TokKind.COMMENT, Utf8.encodeStrict(line)));
 			toks.add(new Cst.Tok(Cst.TokKind.NL, nl));
 			out.add(new Cst.TriviaLine(toks));
 		}
