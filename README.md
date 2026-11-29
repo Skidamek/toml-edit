@@ -20,7 +20,7 @@ repositories {
 }
 
 dependencies {
-    implementation("pl.skidam:toml-edit:0.4.0")
+    implementation("pl.skidam:toml-edit:0.4.1")
 }
 ```
 
@@ -96,9 +96,9 @@ byte[] updated = doc.text();
 ## Build and verify
 
 ```sh
-./gradlew check javadoc        # toml-test v1.1.0, property tests, README checks, 5k fuzz smoke, strict Javadoc
+./gradlew build
 ./gradlew fuzz -Piters=50000   # extended mutation + edit-sequence fuzz
-./gradlew publishToMavenLocal  # install pl.skidam:toml-edit:0.4.0 locally
+./gradlew publishToMavenLocal  # install pl.skidam:toml-edit locally
 ```
 
 ## License
