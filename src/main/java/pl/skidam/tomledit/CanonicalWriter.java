@@ -23,6 +23,8 @@ final class CanonicalWriter {
 	private int sectionDepth;
 	private int inlineDepth;
 	private boolean hasOutput;
+	/** Set after a headerless parent emits its comment, so the first nested header follows the comment without a blank line. */
+	private boolean suppressSectionSeparator;
 
 	private CanonicalWriter(Comments comments) {
 		this.comments = comments;
@@ -115,20 +117,31 @@ final class CanonicalWriter {
 				}
 			}
 			boolean hasComment = comments.get(path).isPresent();
-			// Skip redundant empty intermediate headers (e.g. [modpack.General] when [modpack.General.main] follows)
-			boolean emitHeader = hasDirect || hasComment || !hasNestedSection;
+			// A header exists to open entries: skip the redundant one (e.g. [modpack.General] when [modpack.General.main] follows) and let a section comment ride above the first nested header.
+			boolean emitHeader = hasDirect || !hasNestedSection;
 			if (emitHeader) {
-				if (hasOutput) out.append('\n');
+				beginSection();
 				comments.get(path).ifPresent(this::writeCommentBlock);
 				out.append('[');
 				writeDottedKey(path);
 				out.append("]\n");
 				hasOutput = true;
+			} else if (hasComment) {
+				beginSection();
+				comments.get(path).ifPresent(this::writeCommentBlock);
+				hasOutput = true;
+				suppressSectionSeparator = true;
 			}
 			writeTableBody(table, path, false);
 		} finally {
 			leaveSection(table);
 		}
+	}
+
+	/** Starts a section, separated from earlier output by a blank line unless a headerless parent just wrote its comment. */
+	private void beginSection() {
+		if (hasOutput && !suppressSectionSeparator) out.append('\n');
+		suppressSectionSeparator = false;
 	}
 
 	private void writeArrayOfTables(TomlValue.Array array, ConfigPath path) {
@@ -138,7 +151,7 @@ final class CanonicalWriter {
 				TomlValue.Table elem = (TomlValue.Table) array.get(i);
 				enterCycleOnly(elem);
 				try {
-					if (hasOutput) out.append('\n');
+					beginSection();
 					if (i == 0) {
 						comments.get(path).ifPresent(this::writeCommentBlock);
 					}

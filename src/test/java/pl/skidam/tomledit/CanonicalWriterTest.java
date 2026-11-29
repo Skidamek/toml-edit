@@ -112,6 +112,43 @@ class CanonicalWriterTest {
 	}
 
 	@Test
+	void sectionCommentOnAnImplicitTableRidesAboveTheFirstNestedHeader() {
+		TomlValue.Table root = TomlValue.table()
+				.put("modpack", TomlValue.table().put("name", TomlValue.str("Pack")))
+				.put("groups", TomlValue.table().put("main", TomlValue.table().put("selection", TomlValue.str("REQUIRED"))));
+		Comments comments = Comments.builder()
+				.put(ConfigPath.of("groups"), "Each group maps 1:1 to host-modpack/<id>/.")
+				.build();
+
+		byte[] bytes = TomlEdit.canonical(root, comments);
+		String text = new String(bytes, StandardCharsets.UTF_8);
+
+		assertFalse(text.contains("[groups]\n"), "a comment alone must not force an empty header:\n" + text);
+		assertTrue(text.contains("# Each group maps 1:1 to host-modpack/<id>/.\n[groups.main]\n"), text);
+
+		ParseResult parsed = TomlEdit.parse(bytes);
+		assertTrue(parsed.isOk(), () -> parsed.error().toString());
+		assertEquals(root, parsed.document().tree());
+		assertArrayEquals(bytes, TomlEdit.canonical(parsed.document().tree(), comments));
+	}
+
+	@Test
+	void commentsOnNestedImplicitTablesStayInOrderAboveTheFirstRealHeader() {
+		TomlValue.Table root = TomlValue.table()
+				.put("a", TomlValue.table()
+						.put("b", TomlValue.table()
+								.put("items", TomlValue.array(TomlValue.table().put("x", TomlValue.integer(1))))));
+		Comments comments = Comments.builder()
+				.put(ConfigPath.of("a"), "a doc")
+				.put(ConfigPath.of("a", "b"), "b doc")
+				.build();
+
+		String text = new String(TomlEdit.canonical(root, comments), StandardCharsets.UTF_8);
+
+		assertEquals("# a doc\n# b doc\n[[a.b.items]]\nx = 1\n", text);
+	}
+
+	@Test
 	void preservesSectionDeclarationOrderAcrossTablesAndArraysOfTables() {
 		TomlValue.Table root = TomlValue.table()
 				.put("first", TomlValue.table().put("a", TomlValue.integer(1)))
